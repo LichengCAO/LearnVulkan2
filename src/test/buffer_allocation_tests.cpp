@@ -6,6 +6,9 @@
 #include "my_vulkan/device.h"
 #include "device_core_test_probe.h"
 #include "clas_buffer_test_fixture.h"
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+#include "utility/render_graph/render_graph_instance.h"
+#endif
 #include <atomic>
 #include <type_traits>
 #include <limits>
@@ -819,6 +822,45 @@ void TestImageThreads()
     std::thread second([value = std::move(view)]() mutable { value.Reset(); }); first.join(); second.join();
     CHECK_TRUE(BufferAllocationTestProbe::AllocationCount() == 0 && hooks.state.images.empty());
 }
+
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+void TestRenderGraphAllocatesOnlyLiveScratch()
+{
+    for (const bool keepScratchPass : {false, true})
+    {
+        Hooks hooks;
+        RenderGraph graph;
+        graph.EnableResourceAliasing(false);
+
+        RenderGraph::BufferInfo buffer;
+        buffer.SetSize(256);
+        buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        graph.AddBuffer("scratch_buffer", buffer);
+
+        RenderGraph::ImageInfo image;
+        image.CustomizeSize2D(8, 8);
+        image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT);
+        graph.AddImage("scratch_image", image);
+
+        RenderGraph::ComputePassInfo scratchPass;
+        scratchPass.AddDescriptorStorageBuffer("scratch_buffer", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        scratchPass.AddStorageImage("scratch_image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        scratchPass.SetNeverCull(keepScratchPass);
+        graph.AddPass("write_scratch", scratchPass);
+        graph.Build();
+
+        const auto expectedCreates = keepScratchPass ? 1u : 0u;
+        {
+            RenderGraphInstance instance(graph);
+            CHECK_TRUE(hooks.state.creates == expectedCreates && hooks.state.imageCreates == expectedCreates &&
+                BufferAllocationTestProbe::AllocationCount() == 2 * expectedCreates,
+                "Instance creation must allocate native scratch only for the live pass!");
+        }
+        CHECK_TRUE(BufferAllocationTestProbe::AllocationCount() == 0,
+            "Destroying the instance must release its scratch allocations!");
+    }
+}
+#endif
 }
 
 void ClasBufferTestFixture::Run(void (*inTest)())
@@ -1279,6 +1321,9 @@ void RunBufferAllocationTests()
     TestImageValidationAndRollback();
     TestImageViewsAndOwners();
     TestImageThreads();
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+    TestRenderGraphAllocatesOnlyLiveScratch();
+#endif
     TestCombinedMemoryRequestUsesCoherentHostAllocation();
     TestInlineTransferValidation();
     TestLifecycleAndMove();

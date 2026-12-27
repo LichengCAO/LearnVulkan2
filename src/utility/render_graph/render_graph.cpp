@@ -197,18 +197,32 @@ auto RenderGraph::BuildResult::GetImageInfo(ImageIndex inImageIndex) const -> co
 	return images[inImageIndex];
 }
 
+auto RenderGraph::BuildResult::_GetNamedBuffer(const std::string& inName) const -> const NamedResource&
+{
+	const auto iter = namedBuffers.find(inName);
+	CHECK_TRUE(iter != namedBuffers.end(), "Render graph build result buffer name is not registered!");
+	return iter->second;
+}
+
+auto RenderGraph::BuildResult::_GetNamedImage(const std::string& inName) const -> const NamedResource&
+{
+	const auto iter = namedImages.find(inName);
+	CHECK_TRUE(iter != namedImages.end(), "Render graph build result image name is not registered!");
+	return iter->second;
+}
+
 auto RenderGraph::BuildResult::GetBufferIndex(const std::string& inName) const -> BufferIndex
 {
-	const auto iter = nameToBuffer.find(inName);
-	CHECK_TRUE(iter != nameToBuffer.end(), "Render graph build result buffer name is not registered!");
-	return iter->second;
+	const BufferIndex index = _GetNamedBuffer(inName).physicalIndex;
+	CHECK_TRUE(index != INVALID_INDEX, "Render graph buffer has no active use!");
+	return index;
 }
 
 auto RenderGraph::BuildResult::GetImageIndex(const std::string& inName) const -> ImageIndex
 {
-	const auto iter = nameToImage.find(inName);
-	CHECK_TRUE(iter != nameToImage.end(), "Render graph build result image name is not registered!");
-	return iter->second;
+	const ImageIndex index = _GetNamedImage(inName).physicalIndex;
+	CHECK_TRUE(index != INVALID_INDEX, "Render graph image has no active use!");
+	return index;
 }
 
 auto RenderGraph::BuildResult::GetPassIndex(const std::string& inName) const -> PassIndex
@@ -224,11 +238,12 @@ auto RenderGraph::BuildResult::GetImageAccessState(
 	const ImageSubresourceRange& inSubresourceRange) const -> AccessState
 {
 	CHECK_TRUE(inPassIndex < passes.size(), "Invalid render graph image usage pass index!");
+	const PassRecord& pass = passes[inPassIndex];
+	CHECK_TRUE(pass.active, "Render graph image access state requires an active pass!");
 	const ImageSubresourceRange range = GetImageInfo(inImageIndex).NormalizeSubresourceRange(inSubresourceRange);
 
 	AccessState state;
 	bool found = false;
-	const PassRecord& pass = passes[inPassIndex];
 	for (const ImageUsage& usage : pass.imageUsages)
 	{
 		if (usage.imageIndex != inImageIndex)
@@ -264,10 +279,11 @@ auto RenderGraph::BuildResult::GetImageAccessState(
 auto RenderGraph::BuildResult::GetBufferAccessState(PassIndex inPassIndex, BufferIndex inBufferIndex) const -> AccessState
 {
 	CHECK_TRUE(inPassIndex < passes.size(), "Invalid render graph buffer usage pass index!");
+	const PassRecord& pass = passes[inPassIndex];
+	CHECK_TRUE(pass.active, "Render graph buffer access state requires an active pass!");
 
 	AccessState state;
 	bool found = false;
-	const PassRecord& pass = passes[inPassIndex];
 	for (const BufferUsage& usage : pass.bufferUsages)
 	{
 		if (usage.bufferIndex != inBufferIndex)
@@ -632,27 +648,14 @@ auto RenderGraph::_CreateBuildContext() const -> BuildContext
 	context.passes = m_passes;
 	context.imageInfos = m_images;
 	context.bufferInfos = m_buffers;
-	context.nameToImage = m_nameToImage;
-	context.nameToBuffer = m_nameToBuffer;
 	context.extraDependencies = m_extraDependencies;
 	context.enableResourceAliasing = m_enableResourceAliasing;
-	context.logicalToPhysicalImages.resize(context.imageInfos.size());
-	context.logicalToPhysicalBuffers.resize(context.bufferInfos.size());
-	for (ImageIndex index = 0; index < context.logicalToPhysicalImages.size(); ++index)
-	{
-		context.logicalToPhysicalImages[index] = index;
-	}
-	for (BufferIndex index = 0; index < context.logicalToPhysicalBuffers.size(); ++index)
-	{
-		context.logicalToPhysicalBuffers[index] = index;
-	}
 
 	for (const PassRecord& pass : context.passes)
 	{
 		for (const ImageUsage& usage : pass.imageUsages)
 		{
-			const auto imageIter = context.nameToImage.find(usage.image);
-			CHECK_TRUE(imageIter != context.nameToImage.end(), "Render graph image name is not registered!");
+			const ImageIndex imageIndex = _GetImageIndex(usage.image);
 			VkImageUsageFlags inferredUsage = 0;
 			switch (usage.type)
 			{
@@ -672,7 +675,7 @@ auto RenderGraph::_CreateBuildContext() const -> BuildContext
 			default:
 				break;
 			}
-			context.imageInfos[imageIter->second].m_usage |= inferredUsage;
+			context.imageInfos[imageIndex].m_usage |= inferredUsage;
 		}
 	}
 	return context;
@@ -798,9 +801,7 @@ void RenderGraph::_ResolvePassUsages(BuildContext& inoutContext) const
 	{
 		for (ImageUsage& usage : pass.imageUsages)
 		{
-			const auto imageIter = inoutContext.nameToImage.find(usage.image);
-			CHECK_TRUE(imageIter != inoutContext.nameToImage.end(), "Render graph image name is not registered!");
-			const ImageIndex imageIndex = imageIter->second;
+			const ImageIndex imageIndex = _GetImageIndex(usage.image);
 			usage.imageIndex = imageIndex;
 			CHECK_TRUE(imageIndex < inoutContext.imageInfos.size(), "Render graph image index is invalid!");
 			const ImageInfo& imageInfo = inoutContext.imageInfos[imageIndex];
@@ -811,9 +812,7 @@ void RenderGraph::_ResolvePassUsages(BuildContext& inoutContext) const
 		}
 		for (BufferUsage& usage : pass.bufferUsages)
 		{
-			const auto bufferIter = inoutContext.nameToBuffer.find(usage.buffer);
-			CHECK_TRUE(bufferIter != inoutContext.nameToBuffer.end(), "Render graph buffer name is not registered!");
-			usage.bufferIndex = bufferIter->second;
+			usage.bufferIndex = _GetBufferIndex(usage.buffer);
 			CHECK_TRUE(usage.bufferIndex < inoutContext.bufferInfos.size(), "Render graph buffer index is invalid!");
 			const BufferInfo& bufferInfo = inoutContext.bufferInfos[usage.bufferIndex];
 			CHECK_TRUE(
@@ -1998,88 +1997,47 @@ void RenderGraph::_BuildResourceAliases(BuildContext& inoutContext, const BuildR
 		});
 }
 
-void RenderGraph::_MaterializeResourceAliases(BuildContext& inoutContext) const
+void RenderGraph::_MaterializePhysicalResources(BuildContext& inoutContext, BuildResult& inoutResult) const
 {
 	CHECK_TRUE(!inoutContext.aliasesMaterialized, "Render graph aliases are already materialized!");
-	CHECK_TRUE(
-		inoutContext.bufferAliasRoots.size() == inoutContext.bufferInfos.size(),
-		"Render graph buffer alias mapping size is invalid!");
-	CHECK_TRUE(
-		inoutContext.imageAliasRoots.size() == inoutContext.imageInfos.size(),
-		"Render graph image alias mapping size is invalid!");
-	for (BufferIndex index = 0; index < inoutContext.bufferAliasRoots.size(); ++index)
+	auto funcMaterialize = [](
+		const auto& inInfos,
+		const auto& inResources,
+		const std::vector<uint32_t>& inAliasRoots,
+		auto& outPhysicalInfos,
+		auto& outNamedResources) -> std::vector<uint32_t>
 	{
-		const BufferIndex root = inoutContext.bufferAliasRoots[index];
-		CHECK_TRUE(root < inoutContext.bufferAliasRoots.size(), "Render graph buffer alias root is invalid!");
-		CHECK_TRUE(inoutContext.bufferAliasRoots[root] == root, "Render graph buffer alias mapping is not canonical!");
-	}
-	for (ImageIndex index = 0; index < inoutContext.imageAliasRoots.size(); ++index)
-	{
-		const ImageIndex root = inoutContext.imageAliasRoots[index];
-		CHECK_TRUE(root < inoutContext.imageAliasRoots.size(), "Render graph image alias root is invalid!");
-		CHECK_TRUE(inoutContext.imageAliasRoots[root] == root, "Render graph image alias mapping is not canonical!");
-	}
-
-	inoutContext.logicalToPhysicalBuffers.assign(inoutContext.bufferInfos.size(), INVALID_INDEX);
-	inoutContext.logicalToPhysicalImages.assign(inoutContext.imageInfos.size(), INVALID_INDEX);
+		CHECK_TRUE(inAliasRoots.size() == inInfos.size() && inResources.size() == inInfos.size(),
+			"Render graph resource alias mapping size is invalid!");
+		std::vector<uint32_t> logicalToPhysical(inInfos.size(), INVALID_INDEX);
+		outNamedResources.reserve(inInfos.size());
+		for (uint32_t index = 0; index < inInfos.size(); ++index)
+		{
+			const auto& info = inInfos[index];
+			if (!inResources[index].usages.empty())
+			{
+				const uint32_t root = inAliasRoots[index];
+				CHECK_TRUE(root < inInfos.size() && inAliasRoots[root] == root,
+					"Render graph resource alias root is invalid!");
+				CHECK_TRUE(!inResources[root].usages.empty(), "Render graph alias root has no active use!");
+				if (logicalToPhysical[root] == INVALID_INDEX)
+				{
+					logicalToPhysical[root] = static_cast<uint32_t>(outPhysicalInfos.size());
+					outPhysicalInfos.push_back(inInfos[root]);
+				}
+				logicalToPhysical[index] = logicalToPhysical[root];
+			}
+			outNamedResources.emplace(info.m_name, BuildResult::NamedResource{ logicalToPhysical[index], info.m_external });
+		}
+		return logicalToPhysical;
+	};
 
 	std::vector<BufferInfo> physicalBuffers;
 	std::vector<ImageInfo> physicalImages;
-	std::vector<BufferIndex> rootToPhysicalBuffer(inoutContext.bufferInfos.size(), INVALID_INDEX);
-	std::vector<ImageIndex> rootToPhysicalImage(inoutContext.imageInfos.size(), INVALID_INDEX);
-
-	for (BufferIndex logicalIndex = 0; logicalIndex < inoutContext.bufferInfos.size(); ++logicalIndex)
-	{
-		const BufferIndex root = inoutContext.bufferAliasRoots[logicalIndex];
-		CHECK_TRUE(root < inoutContext.bufferInfos.size(), "Render graph buffer alias root is invalid!");
-		if (rootToPhysicalBuffer[root] == INVALID_INDEX)
-		{
-			rootToPhysicalBuffer[root] = static_cast<BufferIndex>(physicalBuffers.size());
-			physicalBuffers.push_back(inoutContext.bufferInfos[root]);
-		}
-		inoutContext.logicalToPhysicalBuffers[logicalIndex] = rootToPhysicalBuffer[root];
-	}
-
-	for (ImageIndex logicalIndex = 0; logicalIndex < inoutContext.imageInfos.size(); ++logicalIndex)
-	{
-		const ImageIndex root = inoutContext.imageAliasRoots[logicalIndex];
-		CHECK_TRUE(root < inoutContext.imageInfos.size(), "Render graph image alias root is invalid!");
-		if (rootToPhysicalImage[root] == INVALID_INDEX)
-		{
-			rootToPhysicalImage[root] = static_cast<ImageIndex>(physicalImages.size());
-			physicalImages.push_back(inoutContext.imageInfos[root]);
-		}
-		inoutContext.logicalToPhysicalImages[logicalIndex] = rootToPhysicalImage[root];
-	}
-
-	for (auto& [name, index] : inoutContext.nameToBuffer)
-	{
-		CHECK_TRUE(index < inoutContext.logicalToPhysicalBuffers.size(), "Render graph named buffer index is invalid!");
-		index = inoutContext.logicalToPhysicalBuffers[index];
-	}
-	for (auto& [name, index] : inoutContext.nameToImage)
-	{
-		CHECK_TRUE(index < inoutContext.logicalToPhysicalImages.size(), "Render graph named image index is invalid!");
-		index = inoutContext.logicalToPhysicalImages[index];
-	}
-
-	for (PassRecord& pass : inoutContext.passes)
-	{
-		for (ImageUsage& usage : pass.imageUsages)
-		{
-			CHECK_TRUE(
-				usage.imageIndex < inoutContext.logicalToPhysicalImages.size(),
-				"Render graph image usage index is invalid before alias materialization!");
-			usage.imageIndex = inoutContext.logicalToPhysicalImages[usage.imageIndex];
-		}
-		for (BufferUsage& usage : pass.bufferUsages)
-		{
-			CHECK_TRUE(
-				usage.bufferIndex < inoutContext.logicalToPhysicalBuffers.size(),
-				"Render graph buffer usage index is invalid before alias materialization!");
-			usage.bufferIndex = inoutContext.logicalToPhysicalBuffers[usage.bufferIndex];
-		}
-	}
+	const auto logicalToPhysicalBuffers = funcMaterialize(inoutContext.bufferInfos, inoutContext.buffers,
+		inoutContext.bufferAliasRoots, physicalBuffers, inoutResult.namedBuffers);
+	const auto logicalToPhysicalImages = funcMaterialize(inoutContext.imageInfos, inoutContext.images,
+		inoutContext.imageAliasRoots, physicalImages, inoutResult.namedImages);
 
 	inoutContext.bufferInfos = std::move(physicalBuffers);
 	inoutContext.imageInfos = std::move(physicalImages);
@@ -2088,19 +2046,29 @@ void RenderGraph::_MaterializeResourceAliases(BuildContext& inoutContext) const
 
 	for (PassIndex passIndex = 0; passIndex < inoutContext.passes.size(); ++passIndex)
 	{
-		const PassRecord& pass = inoutContext.passes[passIndex];
+		PassRecord& pass = inoutContext.passes[passIndex];
 		if (!pass.active)
 		{
+			for (ImageUsage& usage : pass.imageUsages)
+			{
+				usage.imageIndex = INVALID_INDEX;
+			}
+			for (BufferUsage& usage : pass.bufferUsages)
+			{
+				usage.bufferIndex = INVALID_INDEX;
+			}
 			continue;
 		}
 
-		for (const ImageUsage& usage : pass.imageUsages)
+		for (ImageUsage& usage : pass.imageUsages)
 		{
+			usage.imageIndex = logicalToPhysicalImages.at(usage.imageIndex);
 			CHECK_TRUE(usage.imageIndex < inoutContext.images.size(), "Materialized render graph image index is invalid!");
 			inoutContext.images[usage.imageIndex].usages.emplace_back(passIndex, usage);
 		}
-		for (const BufferUsage& usage : pass.bufferUsages)
+		for (BufferUsage& usage : pass.bufferUsages)
 		{
+			usage.bufferIndex = logicalToPhysicalBuffers.at(usage.bufferIndex);
 			CHECK_TRUE(usage.bufferIndex < inoutContext.buffers.size(), "Materialized render graph buffer index is invalid!");
 			inoutContext.buffers[usage.bufferIndex].usages.emplace_back(passIndex, usage);
 		}
@@ -2699,15 +2667,13 @@ auto RenderGraph::Build() -> const BuildResult&
 		_BuildScheduleAndBatches(context, buildResult);
 	}
 	_BuildResourceAliases(context, buildResult);
-	_MaterializeResourceAliases(context);
+	_MaterializePhysicalResources(context, buildResult);
 	_BuildScheduledResourceBarriers(context, buildResult);
 	_BuildSubmitBoundaries(context, buildResult);
 	_BuildManagedRenderPassPlans(context, buildResult);
 	buildResult.passes = std::move(context.passes);
 	buildResult.buffers = std::move(context.bufferInfos);
 	buildResult.images = std::move(context.imageInfos);
-	buildResult.nameToBuffer = std::move(context.nameToBuffer);
-	buildResult.nameToImage = std::move(context.nameToImage);
 	buildResult.nameToPass = m_nameToPass;
 
 	uint32_t scheduledPassCount = 0;

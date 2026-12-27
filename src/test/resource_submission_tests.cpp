@@ -476,6 +476,13 @@ struct ResourceSubmissionTestProbe
     static void RenderGraphUsesCallerContext(size_t inFailAtSubmit = 0)
     {
         RenderGraph graph;
+        RenderGraph::BufferInfo unusedBuffer;
+        unusedBuffer.SetAsExternal(RenderGraph::QueueType::COMPUTE);
+        graph.AddBuffer("unused_buffer", unusedBuffer);
+        RenderGraph::ImageInfo unusedImage;
+        unusedImage.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+        graph.AddImage("unused_image", unusedImage);
+
         RenderGraph::GraphicsPassInfo producer;
         RenderGraph::ComputePassInfo consumer;
         producer.SetNeverCull();
@@ -542,12 +549,43 @@ struct ResourceSubmissionTestProbe
             rejected = std::string_view(error.what()) == "Graph pass preparation failed";
         }
         CHECK_TRUE(rejected && hooks.state.submitCount == 0,
-            "A preparation error before the first graph submission must throw to the caller!");
+            "Execution must reach pass preparation with unused imports unbound and propagate its error!");
 
         failBeforeSubmit = false;
+        Buffer unusedBufferBinding;
+        Image unusedImageBinding;
+        QueueDependency dependency;
+        const auto checkUnusedDependency = [&](const RenderGraphInstance::ExecuteInfo& inExecute)
+        {
+            bool rejectedBeforeSubmit = false;
+            try { instance.Execute(inExecute); }
+            catch (const std::runtime_error& error)
+            {
+                rejectedBeforeSubmit = std::string_view(error.what()) ==
+                    "External resource dependency requires an active access on its declared queue!";
+            }
+            CHECK_TRUE(rejectedBeforeSubmit && hooks.state.submitCount == 0,
+                "Dependencies for unused imports must fail before any submission!");
+        };
+        for (const bool acquire : {false, true})
+        {
+            auto* acquireDependency = acquire ? &dependency : nullptr;
+            auto* releaseDependency = acquire ? nullptr : &dependency;
+            auto bufferExecute = execute;
+            bufferExecute.SetUpExternalBuffer("unused_buffer", { .pBuffer = &unusedBufferBinding,
+                .pAcquireDependency = acquireDependency, .pReleaseDependency = releaseDependency });
+            checkUnusedDependency(bufferExecute);
+            auto imageExecute = execute;
+            imageExecute.SetUpExternalImage("unused_image", { .pImage = &unusedImageBinding,
+                .pAcquireDependency = acquireDependency, .pReleaseDependency = releaseDependency });
+            checkUnusedDependency(imageExecute);
+        }
+
+        execute.SetUpExternalBuffer("unused_buffer", { .pBuffer = &unusedBufferBinding });
+        execute.SetUpExternalImage("unused_image", { .pImage = &unusedImageBinding });
         instance.Execute(execute);
         CHECK_TRUE(hooks.state.submitCount == 2 && hooks.state.waitCount == 0 && hooks.state.idleCount == 0,
-            "Successful graph execution must submit both batches without waiting for the GPU!");
+            "Graph execution must ignore unused import bindings and submit without waiting for the GPU!");
         CHECK_TRUE(hooks.state.producerSignal != VK_NULL_HANDLE && hooks.state.consumerWait == hooks.state.producerSignal &&
             hooks.state.waitStage == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
             "An explicit edge without a resource barrier must wait for all commands!");

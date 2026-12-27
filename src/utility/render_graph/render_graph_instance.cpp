@@ -239,8 +239,15 @@ void RenderGraphInstance::_ApplyExternalResources(const ExecuteInfo& inExecuteIn
 
 	for (const ExecuteInfo::ExternalBufferBinding& binding : inExecuteInfo.m_externalBuffers)
 	{
-		const BufferIndex index = m_buildResult.GetBufferIndex(binding.name);
-		CHECK_TRUE(m_buildResult.GetBufferInfo(index).m_external, "Render graph buffer is not external!");
+		const auto& resource = m_buildResult._GetNamedBuffer(binding.name);
+		CHECK_TRUE(resource.external, "Render graph buffer is not external!");
+		const BufferIndex index = resource.physicalIndex;
+		if (index == INVALID_INDEX)
+		{
+			CHECK_TRUE(binding.info.pAcquireDependency == nullptr && binding.info.pReleaseDependency == nullptr,
+				"External resource dependency requires an active access on its declared queue!");
+			continue;
+		}
 		CHECK_TRUE(binding.info.pBuffer != nullptr, "External render graph buffer is null!");
 		CHECK_TRUE(!m_externalBufferInfos[index].has_value(), "External render graph buffer is already set up!");
 		m_externalBufferInfos[index] = binding.info;
@@ -248,8 +255,15 @@ void RenderGraphInstance::_ApplyExternalResources(const ExecuteInfo& inExecuteIn
 
 	for (const ExecuteInfo::ExternalImageBinding& binding : inExecuteInfo.m_externalImages)
 	{
-		const ImageIndex index = m_buildResult.GetImageIndex(binding.name);
-		CHECK_TRUE(m_buildResult.GetImageInfo(index).m_external, "Render graph image is not external!");
+		const auto& resource = m_buildResult._GetNamedImage(binding.name);
+		CHECK_TRUE(resource.external, "Render graph image is not external!");
+		const ImageIndex index = resource.physicalIndex;
+		if (index == INVALID_INDEX)
+		{
+			CHECK_TRUE(binding.info.pAcquireDependency == nullptr && binding.info.pReleaseDependency == nullptr,
+				"External resource dependency requires an active access on its declared queue!");
+			continue;
+		}
 		CHECK_TRUE(binding.info.pImage != nullptr, "External render graph image is null!");
 		CHECK_TRUE(!m_externalImageInfos[index].has_value(), "External render graph image is already set up!");
 		m_externalImageInfos[index] = binding.info;

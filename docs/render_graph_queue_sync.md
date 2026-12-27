@@ -109,7 +109,11 @@ instance.Execute(executeInfo);
 `SubmitQueue()` 会消费该队列的所有待提交请求。pass 回调通过 Graph 提供的命令缓冲录制。
 外部依赖的生产和消费、Graph 提交以及完成 fence 的等待都应使用同一个 context。
 
-`RenderGraphInstance` 构造时创建 internal resource。每次 `Execute()` 都必须通过 `ExecuteInfo::SetUpPass()` 提供所有 active pass 的 process；pass process 和 clear-value override 不会沿用上一次 Execute 的配置。包含 external Vulkan handle 的 barrier command、image view 和 framebuffer 在 `Execute()` 绑定外部资源后准备。Internal resource 会跨 Execute 保留；调用者必须在同一 Instance 再次 Execute 或销毁前完成上一次 Execute。Swapchain size 改变时，应在相关 GPU 工作完成后重建整个 Instance。
+`RenderGraphInstance` 构造时只为活跃 Pass 使用的内部资源创建物理存储。`Execute()` 只要求绑定活跃 Pass 使用的外部资源。已声明但未使用的外部资源可以省略绑定，只提供资源指针时会被忽略。如果为它提供 acquire 或 release 依赖，`Execute()` 会在提交前报错。
+
+`BuildResult::GetBufferIndex()` 和 `GetImageIndex()` 返回活跃资源的物理索引。同一物理资源的别名共享索引。未声明的名称和没有活跃访问的资源分别报错。被裁 Pass 仍可按名称查询，其访问记录保留资源名称，物理索引为 `INVALID_INDEX`。
+
+每次 `Execute()` 都必须通过 `ExecuteInfo::SetUpPass()` 提供所有 active pass 的 process；pass process 和 clear-value override 不会沿用上一次 Execute 的配置。包含 external Vulkan handle 的 barrier command、image view 和 framebuffer 在 `Execute()` 绑定外部资源后准备。Internal resource 会跨 Execute 保留；调用者必须在同一 Instance 再次 Execute 或销毁前完成上一次 Execute。Swapchain size 改变时，应在相关 GPU 工作完成后重建整个 Instance。
 
 ## Dependency 语义
 

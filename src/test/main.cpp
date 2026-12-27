@@ -1751,7 +1751,7 @@ namespace
 		ExpectThrows([&] { graph.Build(); }, "require exclusive sharing mode");
 	}
 
-	void TestRenderGraphDeadScratchBaseline()
+	void TestRenderGraphPrunesDeadScratch()
 	{
 		for (const bool keepScratchPass : {false, true})
 		{
@@ -1760,6 +1760,9 @@ namespace
 			scratch.SetSize(256);
 			scratch.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 			graph.AddBuffer("scratch", scratch);
+			RenderGraph::ImageInfo scratchImage;
+			scratchImage.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT);
+			graph.AddImage("scratch_image", scratchImage);
 
 			RenderGraph::BufferInfo output;
 			output.SetAsExternal(RenderGraph::QueueType::COMPUTE);
@@ -1767,6 +1770,7 @@ namespace
 
 			RenderGraph::ComputePassInfo scratchPass;
 			scratchPass.AddDescriptorStorageBuffer("scratch", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+			scratchPass.AddStorageImage("scratch_image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 			scratchPass.SetNeverCull(keepScratchPass);
 			graph.AddPass("write_scratch", scratchPass);
 
@@ -1786,21 +1790,34 @@ namespace
 				std::ranges::find(scheduled, "write_output") != scheduled.end(), "The external output must be scheduled!");
 			CHECK_TRUE((std::ranges::find(scheduled, "write_scratch") != scheduled.end()) == keepScratchPass,
 				"Only the never-cull scratch writer must be scheduled!");
+			const auto& scratchRecord = plan.GetPass(plan.GetPassIndex("write_scratch"));
+			CHECK_TRUE(scratchRecord.name == "write_scratch" && scratchRecord.active == keepScratchPass &&
+				scratchRecord.bufferUsages.at(0).buffer == "scratch" &&
+				scratchRecord.imageUsages.at(0).image == "scratch_image",
+				"The scratch pass and its named resource declarations must remain available for diagnostics!");
 
 			const auto outputIndex = plan.GetBufferIndex("output");
 			CHECK_TRUE(!plan.GetBufferSubmitBoundary(outputIndex).IsEmpty(),
 				"The external output must have a live submit boundary!");
+			CHECK_TRUE(plan.GetBufferCount() == (keepScratchPass ? 2u : 1u) &&
+				plan.GetImageCount() == (keepScratchPass ? 1u : 0u),
+				"The physical plan must contain only resources used by scheduled passes!");
+			ExpectThrows([&] { plan.GetBufferIndex("missing"); }, "buffer name is not registered");
+			ExpectThrows([&] { plan.GetImageIndex("missing"); }, "image name is not registered");
 			if (keepScratchPass)
 			{
 				const auto scratchIndex = plan.GetBufferIndex("scratch");
-				CHECK_TRUE(plan.GetBufferCount() == 2 && scratchIndex < plan.GetBufferCount() &&
-					scratchIndex != outputIndex,
-					"Live scratch must have its own physical buffer alongside the external output!");
+				CHECK_TRUE(scratchIndex < plan.GetBufferCount() && scratchIndex != outputIndex &&
+					plan.GetImageIndex("scratch_image") < plan.GetImageCount(),
+					"Live scratch names must resolve to physical resources alongside the external output!");
 			}
-			else if (plan.GetBufferCount() != 1)
+			else
 			{
-				std::cout << "[RenderGraph baseline] The culled scratch writer leaves "
-					<< plan.GetBufferCount() << " physical buffers in the plan (one live external output).\n";
+				CHECK_TRUE(scratchRecord.bufferUsages.front().bufferIndex == RenderGraph::INVALID_INDEX &&
+					scratchRecord.imageUsages.front().imageIndex == RenderGraph::INVALID_INDEX,
+					"Culled pass diagnostics must not identify another resource's physical slot!");
+				ExpectThrows([&] { plan.GetBufferIndex("scratch"); }, "buffer has no active use");
+				ExpectThrows([&] { plan.GetImageIndex("scratch_image"); }, "image has no active use");
 			}
 		}
 	}
@@ -1956,6 +1973,7 @@ namespace
 		RenderGraph::BufferInfo scratch;
 		scratch.SetSize(256);
 		scratch.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+		graph.AddBuffer("unused_scratch", scratch);
 		graph.AddBuffer("scratch_a", scratch);
 		graph.AddBuffer("scratch_b", scratch);
 
@@ -2141,6 +2159,7 @@ namespace
 
 		RenderGraph::ImageInfo scratch;
 		scratch.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+		graph.AddImage("unused_scratch", scratch);
 		graph.AddImage("scratch_a", scratch);
 		graph.AddImage("scratch_b", scratch);
 
@@ -2726,7 +2745,7 @@ auto main(int argc, char** argv) -> int
 		TestCrossQueueWriteAfterWriteBuildsSync();
 		TestRenderGraphCrossQueueReleaseFollowsLastSourceRead();
 		TestRenderGraphRejectsConcurrentInternalBuffers();
-		TestRenderGraphDeadScratchBaseline();
+		TestRenderGraphPrunesDeadScratch();
 		TestNeverCullPassWithoutExternalUsageIsScheduled();
 		TestCullKeepsExternalUsageDependencies();
 		TestStorageOverwriteCulling();

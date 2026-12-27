@@ -124,6 +124,8 @@ public:
 		void SetUpPass(
 			const std::string& inName,
 			const PassInfo& inPassInfo);
+		// Execute requires bindings for external resources used by active passes.
+		// An unused external resource may have a binding without queue dependencies.
 		void SetUpExternalBuffer(
 			const std::string& inName,
 			const ExternalBufferInfo& inBufferInfo);

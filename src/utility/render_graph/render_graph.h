@@ -284,9 +284,16 @@ private:
 	class BuildResult
 	{
 		friend class RenderGraph;
+		friend class RenderGraphInstance;
 		friend struct RenderGraphTestProbe;
 
 	private:
+		struct NamedResource
+		{
+			uint32_t physicalIndex = INVALID_INDEX;
+			bool external = false;
+		};
+
 		std::vector<PassRecord> passes;
 		std::vector<SubmitBatch> submitBatches;
 		SubmitBoundary graphBoundary;
@@ -294,13 +301,18 @@ private:
 		std::vector<ImageInfo> images;
 		std::vector<SubmitBoundary> bufferBoundaries;
 		std::vector<SubmitBoundary> imageBoundaries;
-		std::unordered_map<std::string, BufferIndex> nameToBuffer;
-		std::unordered_map<std::string, ImageIndex> nameToImage;
+		std::unordered_map<std::string, NamedResource> namedBuffers;
+		std::unordered_map<std::string, NamedResource> namedImages;
 		std::unordered_map<std::string, PassIndex> nameToPass;
 		bool valid = false;
 
+		auto _GetNamedBuffer(const std::string& inName) const -> const NamedResource&;
+		auto _GetNamedImage(const std::string& inName) const -> const NamedResource&;
+
 	public:
 		auto IsValid() const->bool;
+		// Pass records retain declared resource names even when the pass is culled.
+		// Culled passes have no physical usage indices.
 		auto GetPassCount() const->size_t;
 		auto GetPass(PassIndex inPassIndex) const->const PassRecord&;
 		auto GetSubmitBatchCount() const->size_t;
@@ -308,10 +320,12 @@ private:
 		auto GetGraphSubmitBoundary() const->const SubmitBoundary& { return graphBoundary; }
 		auto GetBufferSubmitBoundary(BufferIndex inBufferIndex) const->const SubmitBoundary&;
 		auto GetImageSubmitBoundary(ImageIndex inImageIndex) const->const SubmitBoundary&;
+		// Resource counts and indices describe physical slots used by active passes.
 		auto GetBufferCount() const->size_t;
 		auto GetImageCount() const->size_t;
 		auto GetBufferInfo(BufferIndex inBufferIndex) const->const BufferInfo&;
 		auto GetImageInfo(ImageIndex inImageIndex) const->const ImageInfo&;
+		// Both lookups require a declared resource with at least one active use.
 		auto GetBufferIndex(const std::string& inName) const->BufferIndex;
 		auto GetImageIndex(const std::string& inName) const->ImageIndex;
 		auto GetPassIndex(const std::string& inName) const->PassIndex;
@@ -390,13 +404,9 @@ private:
 		std::vector<BufferRecord> buffers;
 		std::vector<ImageInfo> imageInfos;
 		std::vector<BufferInfo> bufferInfos;
-		std::unordered_map<std::string, ImageIndex> nameToImage;
-		std::unordered_map<std::string, BufferIndex> nameToBuffer;
 		std::vector<DependencyEdge> extraDependencies;
 		std::vector<ImageIndex> imageAliasRoots;
 		std::vector<BufferIndex> bufferAliasRoots;
-		std::vector<ImageIndex> logicalToPhysicalImages;
-		std::vector<BufferIndex> logicalToPhysicalBuffers;
 		bool enableResourceAliasing = true;
 		bool aliasesMaterialized = false;
 
@@ -681,7 +691,7 @@ private:
 	void _BuildScheduleAndBatches(BuildContext& inContext, BuildResult& inoutResult) const;
 	auto _OrderCrossQueueAccesses(BuildContext& inoutContext, const BuildResult& inSchedule) const -> bool;
 	void _BuildResourceAliases(BuildContext& inoutContext, const BuildResult& inResult) const;
-	void _MaterializeResourceAliases(BuildContext& inoutContext) const;
+	void _MaterializePhysicalResources(BuildContext& inoutContext, BuildResult& inoutResult) const;
 	void _BuildScheduledResourceBarriers(BuildContext& inContext, BuildResult& inoutResult) const;
 	void _BuildSubmitBoundaries(const BuildContext& inContext, BuildResult& inoutResult) const;
 	void _BuildManagedRenderPassPlans(const BuildContext& inContext, BuildResult& inoutResult) const;
