@@ -59,6 +59,17 @@ namespace
 		return (static_cast<uint64_t>(inBefore) << 32u) | static_cast<uint64_t>(inAfter);
 	}
 
+	template <typename Usage>
+	void _SetStorageAccess(Usage& inoutUsage, RenderGraph::AccessMode inMode)
+	{
+		using AccessMode = RenderGraph::AccessMode;
+		inoutUsage.reads = inMode == AccessMode::Read || inMode == AccessMode::ReadWrite;
+		inoutUsage.writes = inMode == AccessMode::Write || inMode == AccessMode::ReadWrite;
+		CHECK_TRUE(inoutUsage.reads || inoutUsage.writes, "Invalid render graph storage access mode!");
+		inoutUsage.access = (inoutUsage.reads ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT : 0) |
+			(inoutUsage.writes ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0);
+	}
+
 	template <typename FunctionType>
 	void _ForEachImageSubresource(
 		const RenderGraph::ImageSubresourceRange& inRange,
@@ -367,7 +378,13 @@ auto RenderGraph::BuildResult::GetBarrierMasks(const BarrierPlan& inPlan,
 		return state;
 	};
 	const AccessState src = getState(inPlan.before);
-	const AccessState dst = getState(inPlan.after);
+	AccessState dst = getState(inPlan.after);
+	if (inPlan.firstGraphWrite != INVALID_INDEX && inExternalAccess != 0)
+	{
+		const AccessState write = getState(inPlan.firstGraphWrite);
+		dst.stage |= write.stage;
+		dst.access |= write.access;
+	}
 	const VkImageLayout oldLayout = inPlan.oldLayout.value_or(src.layout);
 	const HazardType hazard = !entering && !src.writes ? HazardType::WAR : (dst.writes ? HazardType::WAW : HazardType::RAW);
 	const bool memory = inPlan.external || _NeedsMemoryDependency(hazard, oldLayout, dst.layout);
@@ -436,21 +453,20 @@ void RenderGraph::PassInfo::AddSampledImage(
 
 void RenderGraph::PassInfo::AddStorageImage(
 	const std::string& inName,
-	VkPipelineStageFlags2 inWriteStage,
-	const ImageSubresourceRange& inRange)
+	VkPipelineStageFlags2 inStage,
+	const ImageSubresourceRange& inRange,
+	AccessMode inAccessMode)
 {
 	CHECK_TRUE(!inName.empty(), "Storage image name cannot be empty!");
-	CHECK_TRUE(inWriteStage != 0, "Storage image stage cannot be empty!");
+	CHECK_TRUE(inStage != 0, "Storage image stage cannot be empty!");
 
 	ImageUsage usage;
 	usage.image = inName;
 	usage.subresourceRange = inRange;
 	usage.type = ResourceUsageType::STORAGE_IMAGE;
 	usage.layout = VK_IMAGE_LAYOUT_GENERAL;
-	usage.stage = inWriteStage;
-	usage.access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-	usage.reads = true;
-	usage.writes = true;
+	usage.stage = inStage;
+	_SetStorageAccess(usage, inAccessMode);
 	m_imageUsages.push_back(usage);
 }
 
@@ -467,17 +483,18 @@ void RenderGraph::PassInfo::AddDescriptorUniformBuffer(const std::string& inName
 	m_bufferUsages.push_back(usage);
 }
 
-void RenderGraph::PassInfo::AddDescriptorStorageBuffer(const std::string& inName, VkPipelineStageFlags2 inWriteStage)
+void RenderGraph::PassInfo::AddDescriptorStorageBuffer(
+	const std::string& inName,
+	VkPipelineStageFlags2 inStage,
+	AccessMode inAccessMode)
 {
 	CHECK_TRUE(!inName.empty(), "Storage buffer name cannot be empty!");
-	CHECK_TRUE(inWriteStage != 0, "Storage buffer stage cannot be empty!");
+	CHECK_TRUE(inStage != 0, "Storage buffer stage cannot be empty!");
 
 	BufferUsage usage;
 	usage.buffer = inName;
-	usage.stage = inWriteStage;
-	usage.access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-	usage.reads = true;
-	usage.writes = true;
+	usage.stage = inStage;
+	_SetStorageAccess(usage, inAccessMode);
 	m_bufferUsages.push_back(usage);
 }
 
@@ -768,9 +785,8 @@ void RenderGraph::EnableResourceAliasing(bool inEnable)
 	_InvalidateBuild();
 }
 
-void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
+void RenderGraph::_ResolvePassUsages(BuildContext& inoutContext) const
 {
-	std::unordered_set<uint64_t> edgeSet;
 	inoutContext.images.assign(inoutContext.imageInfos.size(), {});
 	inoutContext.buffers.assign(inoutContext.bufferInfos.size(), {});
 	for (const BufferInfo& buffer : inoutContext.bufferInfos)
@@ -780,7 +796,6 @@ void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
 	}
 	for (PassRecord& pass : inoutContext.passes)
 	{
-		pass.adjacency.clear();
 		for (ImageUsage& usage : pass.imageUsages)
 		{
 			const auto imageIter = inoutContext.nameToImage.find(usage.image);
@@ -807,18 +822,6 @@ void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
 		}
 	}
 
-	auto funcAddEdge = [&](PassIndex inBefore, PassIndex inAfter)
-	{
-		CHECK_TRUE(inBefore != inAfter, "Render graph dependency cycle detected through self edge!");
-		const uint64_t key = _MakeEdgeKey(inBefore, inAfter);
-		if (!edgeSet.insert(key).second)
-		{
-			return;
-		}
-
-		inoutContext.passes[inBefore].adjacency.push_back(inAfter);
-	};
-
 	for (PassIndex passIndex = 0; passIndex < inoutContext.passes.size(); ++passIndex)
 	{
 		const PassRecord& pass = inoutContext.passes[passIndex];
@@ -833,13 +836,117 @@ void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
 			inoutContext.buffers[bufferIndex].usages.push_back(BuildContext::BufferUsageRef{ passIndex, usage });
 		}
 	}
+}
+
+void RenderGraph::_BuildPassDependencies(BuildContext& inoutContext, bool inForCulling) const
+{
+	struct PassAccess
+	{
+		PassIndex pass;
+		VkAccessFlags2 access = 0;
+		bool reads = false;
+		bool writes = false;
+		bool loadsAttachment = false;
+	};
+
+	for (PassRecord& pass : inoutContext.passes)
+	{
+		pass.adjacency.clear();
+	}
+	std::unordered_set<uint64_t> edgeSet;
+	auto funcAddEdge = [&](PassIndex inBefore, PassIndex inAfter)
+	{
+		if (edgeSet.insert(_MakeEdgeKey(inBefore, inAfter)).second)
+		{
+			inoutContext.passes[inBefore].adjacency.push_back(inAfter);
+		}
+	};
+
+	std::vector<PassAccess> accesses;
+	auto funcAddAccess = [&](const auto& inRef) -> PassAccess&
+	{
+		if (accesses.empty() || accesses.back().pass != inRef.pass)
+		{
+			accesses.push_back({ inRef.pass });
+		}
+		PassAccess& access = accesses.back();
+		access.access |= inRef.access;
+		access.reads |= inRef.reads;
+		access.writes |= inRef.writes;
+		return access;
+	};
+
+	std::vector<PassAccess> pendingReaders;
+	auto funcLinkAccesses = [&](bool inExternal, bool inIsImage)
+	{
+		const auto firstWriter = std::find_if(accesses.begin(), accesses.end(), [](const PassAccess& inAccess)
+		{
+			return inAccess.writes;
+		});
+		PassIndex lastWriter = INVALID_INDEX;
+		pendingReaders.clear();
+
+		for (const PassAccess& access : accesses)
+		{
+			const bool readsStorage = (access.access & VK_ACCESS_2_SHADER_STORAGE_READ_BIT) != 0;
+			if (access.reads)
+			{
+				if (lastWriter != INVALID_INDEX)
+				{
+					funcAddEdge(lastWriter, access.pass);
+				}
+				else if (!inExternal)
+				{
+					CHECK_TRUE(!access.loadsAttachment,
+						"Internal render graph attachment cannot use LOAD before it is written!");
+					if (!access.writes && firstWriter != accesses.end())
+					{
+						funcAddEdge(firstWriter->pass, access.pass);
+					}
+					else if (!access.writes)
+					{
+						CHECK_TRUE(!inIsImage, "Internal render graph image cannot be read before it is written!");
+						CHECK_TRUE(!readsStorage, "Internal render graph buffer cannot be read before it is written!");
+					}
+				}
+			}
+
+			if (!access.writes)
+			{
+				if (lastWriter != INVALID_INDEX || inExternal || readsStorage)
+				{
+					pendingReaders.push_back(access);
+				}
+				continue;
+			}
+
+			const bool storageOverwrite = !access.reads && (access.access & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) != 0;
+			if (lastWriter != INVALID_INDEX && !access.reads && (!inForCulling || !storageOverwrite))
+			{
+				funcAddEdge(lastWriter, access.pass);
+			}
+			// A forward-bound storage read consumes the first writer's result, before the next write.
+			if (lastWriter != INVALID_INDEX || inExternal)
+			{
+				for (const PassAccess& reader : pendingReaders)
+				{
+					const bool storageReadOnly = reader.access == VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+					if (!inForCulling || (!storageOverwrite && !storageReadOnly))
+					{
+						funcAddEdge(reader.pass, access.pass);
+					}
+				}
+				pendingReaders.clear();
+			}
+			lastWriter = access.pass;
+		}
+	};
 
 	for (ImageIndex imageIndex = 0; imageIndex < inoutContext.images.size(); ++imageIndex)
 	{
-		const bool hasExternalInitialState = inoutContext.imageInfos[imageIndex].m_external;
+		const ImageInfo& imageInfo = inoutContext.imageInfos[imageIndex];
 		const auto& refs = inoutContext.images[imageIndex].usages;
-
-		const ImageSubresourceRange imageRange = inoutContext.imageInfos[imageIndex].GetWholeSubresourceRange();
+		const ImageSubresourceRange imageRange = imageInfo.GetWholeSubresourceRange();
 		CHECK_TRUE(imageRange.levelCount > 0 && imageRange.layerCount > 0,
 			"Render graph image must have mip levels and array layers!");
 		CHECK_TRUE(imageRange.layerCount <= UINT32_MAX / imageRange.levelCount,
@@ -847,147 +954,35 @@ void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
 		_ForEachImageSubresource(imageRange, [&](uint32_t inMipLevel, uint32_t inArrayLayer)
 		{
 			const ImageSubresourceRange subresourceRange(inMipLevel, inArrayLayer);
-			std::optional<BuildContext::ImageUsageRef> lastWriter;
-			std::vector<BuildContext::ImageUsageRef> pendingReaders;
-			std::optional<BuildContext::ImageUsageRef> firstWriter;
-
+			accesses.clear();
 			for (const BuildContext::ImageUsageRef& ref : refs)
 			{
-				if (ref.writes && ref.subresourceRange.Overlap(subresourceRange))
+				if (ref.subresourceRange.Overlap(subresourceRange))
 				{
-					firstWriter = ref;
-					break;
+					PassAccess& access = funcAddAccess(ref);
+					access.loadsAttachment |= ref.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
+						ref.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
 				}
 			}
-
-			for (const BuildContext::ImageUsageRef& ref : refs)
-			{
-				if (!ref.subresourceRange.Overlap(subresourceRange))
-				{
-					continue;
-				}
-
-				if (ref.reads)
-				{
-					if (!lastWriter.has_value() && !hasExternalInitialState)
-					{
-						if (ref.type != ResourceUsageType::COLOR_ATTACHMENT &&
-							ref.type != ResourceUsageType::DEPTH_STENCIL_ATTACHMENT &&
-							ref.type != ResourceUsageType::RESOLVE_ATTACHMENT &&
-							!ref.writes &&
-							!firstWriter.has_value())
-						{
-							CHECK_TRUE(false, "Internal render graph image cannot be read before it is written!");
-						}
-						CHECK_TRUE(
-							ref.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-							ref.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_LOAD,
-							"Internal render graph attachment cannot use LOAD before it is written!");
-					}
-
-					if (lastWriter.has_value() && lastWriter->pass != ref.pass)
-					{
-						funcAddEdge(lastWriter->pass, ref.pass);
-					}
-					else if (!hasExternalInitialState && firstWriter.has_value() && firstWriter->pass != ref.pass)
-					{
-						funcAddEdge(firstWriter->pass, ref.pass);
-					}
-					else if (hasExternalInitialState)
-					{
-						pendingReaders.push_back(ref);
-					}
-				}
-
-				if (ref.writes)
-				{
-					if (lastWriter.has_value() && !ref.reads && lastWriter->pass != ref.pass)
-					{
-						funcAddEdge(lastWriter->pass, ref.pass);
-					}
-
-					for (const BuildContext::ImageUsageRef& reader : pendingReaders)
-					{
-						if (reader.pass != ref.pass)
-						{
-							funcAddEdge(reader.pass, ref.pass);
-						}
-					}
-
-					pendingReaders.clear();
-					lastWriter = ref;
-				}
-				else if (ref.reads && lastWriter.has_value())
-				{
-					pendingReaders.push_back(ref);
-				}
-			}
+			funcLinkAccesses(imageInfo.m_external, true);
 		});
 	}
 
 	for (BufferIndex bufferIndex = 0; bufferIndex < inoutContext.buffers.size(); ++bufferIndex)
 	{
-		const bool hasExternalInitialState = inoutContext.bufferInfos[bufferIndex].m_external;
-		const auto& refs = inoutContext.buffers[bufferIndex].usages;
-		std::optional<BuildContext::BufferUsageRef> lastWriter;
-		std::vector<BuildContext::BufferUsageRef> pendingReaders;
-		std::optional<BuildContext::BufferUsageRef> firstWriter;
-
-		for (const BuildContext::BufferUsageRef& ref : refs)
+		accesses.clear();
+		for (const BuildContext::BufferUsageRef& ref : inoutContext.buffers[bufferIndex].usages)
 		{
-			if (ref.writes)
-			{
-				firstWriter = ref;
-				break;
-			}
+			funcAddAccess(ref);
 		}
-
-		for (const BuildContext::BufferUsageRef& ref : refs)
-		{
-			if (ref.reads)
-			{
-				if (lastWriter.has_value() && lastWriter->pass != ref.pass)
-				{
-					funcAddEdge(lastWriter->pass, ref.pass);
-				}
-				else if (!hasExternalInitialState && firstWriter.has_value() && firstWriter->pass != ref.pass)
-				{
-					funcAddEdge(firstWriter->pass, ref.pass);
-				}
-				else if (hasExternalInitialState)
-				{
-					pendingReaders.push_back(ref);
-				}
-			}
-
-			if (ref.writes)
-			{
-				if (lastWriter.has_value() && !ref.reads && lastWriter->pass != ref.pass)
-				{
-					funcAddEdge(lastWriter->pass, ref.pass);
-				}
-
-				for (const BuildContext::BufferUsageRef& reader : pendingReaders)
-				{
-					if (reader.pass != ref.pass)
-					{
-						funcAddEdge(reader.pass, ref.pass);
-					}
-				}
-
-				pendingReaders.clear();
-				lastWriter = ref;
-			}
-			else if (ref.reads && lastWriter.has_value())
-			{
-				pendingReaders.push_back(ref);
-			}
-		}
+		funcLinkAccesses(inoutContext.bufferInfos[bufferIndex].m_external, false);
 	}
-
 	for (const DependencyEdge& edge : inoutContext.extraDependencies)
 	{
-		funcAddEdge(edge.before, edge.after);
+		if (inForCulling || inoutContext.passes[edge.after].active)
+		{
+			funcAddEdge(edge.before, edge.after);
+		}
 	}
 }
 
@@ -1071,18 +1066,6 @@ void RenderGraph::_CullPasses(BuildContext& inContext) const
 		return inPassIndex < inContext.passes.size() && inContext.passes[inPassIndex].active;
 	};
 
-	for (PassRecord& pass : inContext.passes)
-	{
-		pass.adjacency.erase(
-			std::remove_if(
-				pass.adjacency.begin(),
-				pass.adjacency.end(),
-				[&](PassIndex inNextPass)
-				{
-					return !funcIsActive(inNextPass);
-				}),
-			pass.adjacency.end());
-	}
 	for (BuildContext::ImageRecord& image : inContext.images)
 	{
 		auto& refs = image.usages;
@@ -2253,7 +2236,7 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 			BarrierPlan plan = inResource;
 			plan.after = pass;
 
-			auto funcCoverReaders = [&](BarrierPlan& inoutPlan, bool inHandoff)
+			auto funcCoverFollowingAccesses = [&](BarrierPlan& inoutPlan, bool inIncludeFirstWrite)
 			{
 				if (state.writes)
 				{
@@ -2261,15 +2244,15 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 				}
 				for (size_t next = index + 1; next < accesses.size(); ++next)
 				{
-					const auto& [readerPass, readerState] = accesses[next];
-					if (funcQueue(readerPass) != queue ||
-						(!inHandoff && (readerState.writes || readerState.layout != state.layout)))
+					const auto& [nextPass, nextState] = accesses[next];
+					if (funcQueue(nextPass) != queue ||
+						(!inIncludeFirstWrite && (nextState.writes || nextState.layout != state.layout)))
 					{
 						break;
 					}
-					inoutPlan.extraDstStage |= readerState.stage;
-					inoutPlan.extraDstAccess |= readerState.access;
-					if (readerState.writes)
+					inoutPlan.extraDstStage |= nextState.stage;
+					inoutPlan.extraDstAccess |= nextState.access;
+					if (nextState.writes)
 					{
 						break;
 					}
@@ -2281,9 +2264,18 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 				if (image || inExternal)
 				{
 					plan.external = inExternal;
-					if (image)
+					funcCoverFollowingAccesses(plan, /*inIncludeFirstWrite=*/false);
+					if (inExternal && !state.writes)
 					{
-						funcCoverReaders(plan, false);
+						// The first graph write can conflict with incoming access even after initial reads.
+						const auto write = std::find_if(accesses.begin() + 1, accesses.end(), [](const ScheduledAccess& inAccess)
+						{
+							return inAccess.state.writes;
+						});
+						if (write != accesses.end())
+						{
+							plan.firstGraphWrite = write->pass;
+						}
 					}
 					funcEmitLocalBarrier(plan);
 				}
@@ -2299,7 +2291,7 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 				plan.extraDstAccess = state.access;
 				// The new owner must see incoming writes through its initial readers and
 				// its next write, including a storage read-modify-write or attachment load.
-				funcCoverReaders(plan, true);
+				funcCoverFollowingAccesses(plan, /*inIncludeFirstWrite=*/true);
 				funcAddQueueSync(plan.before, plan.after, state.stage | plan.extraDstStage);
 				passToGroup[plan.before].group->queueReleaseBarriers.push_back(plan);
 				passToGroup[plan.after].group->prologueBarriers.push_back(plan);
@@ -2341,7 +2333,7 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 					}
 					if (transition)
 					{
-						funcCoverReaders(hazard, false);
+						funcCoverFollowingAccesses(hazard, /*inIncludeFirstWrite=*/false);
 					}
 					funcEmitLocalBarrier(hazard);
 					transition = false;
@@ -2362,17 +2354,14 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 			BarrierPlan plan = inResource;
 			plan.before = accesses.back().pass;
 			plan.external = true;
-			if (image)
+			if (lastWriter.has_value())
 			{
-				if (lastWriter.has_value())
-				{
-					plan.extraSrcStage = accesses[*lastWriter].state.stage;
-					plan.extraSrcAccess = accesses[*lastWriter].state.access;
-				}
-				for (size_t reader = firstReaderIndex; reader < accesses.size(); ++reader)
-				{
-					plan.extraSrcStage |= accesses[reader].state.stage;
-				}
+				plan.extraSrcStage = accesses[*lastWriter].state.stage;
+				plan.extraSrcAccess = accesses[*lastWriter].state.access;
+			}
+			for (size_t reader = firstReaderIndex; reader < accesses.size(); ++reader)
+			{
+				plan.extraSrcStage |= accesses[reader].state.stage;
 			}
 			passToGroup[plan.before].group->epilogueBarriers.push_back(plan);
 		}
@@ -2698,8 +2687,11 @@ auto RenderGraph::Build() -> const BuildResult&
 
 	BuildContext context = _CreateBuildContext();
 	BuildResult buildResult;
-	_LinkPasses(context);
+	_ResolvePassUsages(context);
+	_BuildPassDependencies(context, /*inForCulling=*/true);
 	_CullPasses(context);
+	// Rebuild hazards so surviving accesses still order across a culled overwrite.
+	_BuildPassDependencies(context, /*inForCulling=*/false);
 	_BuildScheduleAndBatches(context, buildResult);
 	if (_OrderCrossQueueAccesses(context, buildResult))
 	{

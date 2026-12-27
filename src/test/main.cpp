@@ -1081,6 +1081,79 @@ namespace
 			"The leaving transition must wait for both readers of the physical subresource!");
 	}
 
+	void TestExternalStorageBufferReaderScopes()
+	{
+		using AccessMode = RenderGraph::AccessMode;
+		constexpr VkPipelineStageFlags readers = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		for (const bool addWriter : {false, true})
+		{
+			RenderGraph graph;
+			RenderGraph::BufferInfo buffer;
+			buffer.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+			graph.AddBuffer("buffer", buffer);
+			if (addWriter)
+			{
+				RenderGraph::GraphicsPassInfo writer;
+				writer.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT, AccessMode::Write);
+				graph.AddPass("write", writer);
+			}
+			RenderGraph::GraphicsPassInfo vertex;
+			vertex.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, AccessMode::Read);
+			graph.AddPass("read_vertex", vertex);
+			RenderGraph::GraphicsPassInfo fragment;
+			fragment.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, AccessMode::Read);
+			graph.AddPass("read_fragment", fragment);
+
+			const auto& plan = graph.Build();
+			const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
+			if (!addWriter)
+			{
+				const auto enter = plan.GetBarrierMasks(groups.front().prologueBarriers.at(0),
+					VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+				CHECK_TRUE(enter.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT &&
+					enter.dstStageMask == readers && enter.dstAccessMask == VK_ACCESS_SHADER_READ_BIT,
+					"The entering storage buffer barrier must make an external write visible to both reader stages!");
+			}
+			const auto leave = plan.GetBarrierMasks(groups.back().epilogueBarriers.at(0),
+				VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+			CHECK_TRUE((leave.srcStageMask & readers) == readers,
+				"The leaving storage buffer barrier must include both reader stages!");
+			if (addWriter)
+			{
+				CHECK_TRUE((leave.srcStageMask & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT) != 0 &&
+					(leave.srcAccessMask & VK_ACCESS_SHADER_WRITE_BIT) != 0 && leave.dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT,
+					"The leaving barrier after storage reads must still make the storage write visible to external users!");
+			}
+		}
+	}
+
+	void TestExternalStorageBufferWriteAfterRead()
+	{
+		using AccessMode = RenderGraph::AccessMode;
+		RenderGraph graph;
+		RenderGraph::BufferInfo buffer;
+		buffer.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+		graph.AddBuffer("buffer", buffer);
+		RenderGraph::GraphicsPassInfo reader;
+		reader.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, AccessMode::Read);
+		graph.AddPass("read", reader);
+		RenderGraph::GraphicsPassInfo writer;
+		writer.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT, AccessMode::Write);
+		graph.AddPass("overwrite", writer);
+
+		const auto& plan = graph.Build();
+		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
+		const auto enter = plan.GetBarrierMasks(groups.at(0).prologueBarriers.at(0),
+			VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+		CHECK_TRUE(enter.srcStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT && enter.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT &&
+			enter.dstStageMask == (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT) &&
+			enter.dstAccessMask == (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT),
+			"The entering barrier must synchronize an external storage buffer write with both the reader and the overwrite!");
+		const auto war = plan.GetBarrierMasks(groups.at(1).prologueBarriers.at(0));
+		CHECK_TRUE(war.srcStageMask == VK_PIPELINE_STAGE_VERTEX_SHADER_BIT && war.dstStageMask == VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT &&
+			war.srcAccessMask == 0 && war.dstAccessMask == 0, "The in-graph overwrite only needs an execution dependency on the reader!");
+	}
+
 	void TestRenderGraphWriteAfterRead()
 	{
 		RenderGraph graph;
@@ -1240,10 +1313,132 @@ namespace
 		graph.AddImage("image", image);
 
 		RenderGraph::ComputePassInfo writePass;
-		writePass.AddStorageImage("image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		writePass.AddStorageImage("image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, {});
+		writePass.SetNeverCull();
 		graph.AddPass("write", writePass);
 
-		graph.Build();
+		const auto& plan = graph.Build();
+		const auto state = plan.GetImageAccessState(plan.GetPassIndex("write"), plan.GetImageIndex("image"), {0, 0});
+		CHECK_TRUE(state.reads && state.writes &&
+			state.access == (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+			"The legacy storage image declaration with an empty range must default to read-write!");
+	}
+
+	void TestExplicitStorageAccessScopes()
+	{
+		using AccessMode = RenderGraph::AccessMode;
+		RenderGraph graph;
+		RenderGraph::ImageInfo image;
+		image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT);
+		graph.AddImage("image", image);
+		RenderGraph::BufferInfo buffer;
+		buffer.SetSize(256);
+		buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		graph.AddBuffer("buffer", buffer);
+
+		struct Use
+		{
+			const char* name;
+			AccessMode mode;
+			VkPipelineStageFlags2 stage;
+			VkAccessFlags2 access;
+		};
+		constexpr VkAccessFlags2 read = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+		constexpr VkAccessFlags2 write = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+		const Use uses[] = {
+			{"read_forward", AccessMode::Read, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, read},
+			{"initialize", AccessMode::Write, VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT, write},
+			{"read_second", AccessMode::Read, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, read},
+			{"modify", AccessMode::ReadWrite, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, read | write},
+		};
+		for (const auto& use : uses)
+		{
+			RenderGraph::GraphicsPassInfo pass;
+			pass.AddStorageImage("image", use.stage, {}, use.mode);
+			pass.AddDescriptorStorageBuffer("buffer", use.stage, use.mode);
+			pass.SetNeverCull();
+			graph.AddPass(use.name, pass);
+		}
+
+		const auto& plan = graph.Build();
+		const auto imageIndex = plan.GetImageIndex("image");
+		const auto bufferIndex = plan.GetBufferIndex("buffer");
+		for (const auto& use : uses)
+		{
+			const auto pass = plan.GetPassIndex(use.name);
+			const auto imageState = plan.GetImageAccessState(pass, imageIndex, {0, 0});
+			const auto bufferState = plan.GetBufferAccessState(pass, bufferIndex);
+			CHECK_TRUE(imageState.layout == VK_IMAGE_LAYOUT_GENERAL, "Every storage image mode must use GENERAL!");
+			for (const auto& state : {imageState, bufferState})
+			{
+				CHECK_TRUE(state.stage == use.stage && state.access == use.access &&
+					state.reads == ((use.access & read) != 0) && state.writes == ((use.access & write) != 0),
+					"Storage access must match the declared mode and stage!");
+			}
+		}
+
+		const auto names = RenderGraphTestProbe::GetScheduledPassNames(graph);
+		CHECK_TRUE(names.size() == 4 && names.front() == "initialize" && names.back() == "modify",
+			"Both readers must execute between the initializing and subsequent writes!");
+		const auto writer = plan.GetPassIndex("initialize");
+		const auto forwardRead = plan.GetPassIndex("read_forward");
+		const auto secondRead = plan.GetPassIndex("read_second");
+		VkPipelineStageFlags imageReadStages = 0;
+		VkPipelineStageFlags bufferReadStages = 0;
+		for (const auto& group : plan.GetSubmitBatch(0).graphicsGroups)
+		{
+			for (const auto& barrier : group.prologueBarriers)
+			{
+				const bool toReader = barrier.after == forwardRead || barrier.after == secondRead;
+				CHECK_TRUE(!toReader || (barrier.before != forwardRead && barrier.before != secondRead),
+					"Read-only accesses in the same queue and layout need no barrier between them!");
+				if (barrier.before != writer || !toReader)
+					continue;
+				const auto masks = plan.GetBarrierMasks(barrier);
+				CHECK_TRUE(masks.srcAccessMask == VK_ACCESS_SHADER_WRITE_BIT && masks.dstAccessMask == VK_ACCESS_SHADER_READ_BIT,
+					"Storage writes must be made visible to storage readers with precise access masks!");
+				if (barrier.image == imageIndex)
+					imageReadStages |= masks.dstStageMask;
+				if (barrier.buffer == bufferIndex)
+					bufferReadStages |= masks.dstStageMask;
+			}
+		}
+		constexpr VkPipelineStageFlags readers = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		CHECK_TRUE(imageReadStages == readers && bufferReadStages == readers,
+			"The initialization barriers must cover both storage reader stages!");
+	}
+
+	void TestInternalStorageReadsRequireInitializedResources()
+	{
+		constexpr auto stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		using AccessMode = RenderGraph::AccessMode;
+		{
+			RenderGraph graph;
+			RenderGraph::BufferInfo buffer;
+			buffer.SetSize(256);
+			buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			graph.AddBuffer("buffer", buffer);
+			RenderGraph::ComputePassInfo pass;
+			pass.AddDescriptorStorageBuffer("buffer", stage, AccessMode::Read);
+			pass.SetNeverCull();
+			graph.AddPass("read", pass);
+			ExpectThrows([&] { graph.Build(); }, "Internal render graph buffer cannot be read before it is written");
+		}
+		{
+			RenderGraph graph;
+			RenderGraph::ImageInfo image;
+			image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT);
+			image.CustomizeMipLevels(2);
+			graph.AddImage("image", image);
+			RenderGraph::ComputePassInfo writer;
+			writer.AddStorageImage("image", stage, {0, 0}, AccessMode::Write);
+			graph.AddPass("initialize_first_mip", writer);
+			RenderGraph::ComputePassInfo reader;
+			reader.AddStorageImage("image", stage, {}, AccessMode::Read);
+			reader.SetNeverCull();
+			graph.AddPass("read_whole_image", reader);
+			ExpectThrows([&] { graph.Build(); }, "Internal render graph image cannot be read before it is written");
+		}
 	}
 
 	void TestImageSubresourceBarrierUsesMipRange()
@@ -1336,24 +1531,26 @@ namespace
 		RenderGraph graph;
 
 		RenderGraph::ImageInfo image;
-		image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+		image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT);
 		image.CustomizeMipLevels(2);
 		graph.AddImage("image", image);
 
 		RenderGraph::GraphicsPassInfo writePass;
 		RenderGraph::ImageSubresourceRange mip0(0, 0);
-		writePass.AddStorageImage("image", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, mip0);
+		writePass.AddStorageImage("image", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, mip0, RenderGraph::AccessMode::Write);
 		graph.AddPass("graphics_write", writePass);
 
 		RenderGraph::ComputePassInfo readPass;
-		readPass.AddSampledImage("image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, mip0);
+		readPass.AddStorageImage("image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, mip0, RenderGraph::AccessMode::Read);
 		readPass.SetNeverCull();
 		graph.AddPass("compute_read", readPass);
 
 		graph.Build();
 		const auto summary = RenderGraphTestProbe::SummarizeCrossQueueBuild(graph);
 		CHECK_TRUE(summary.graphicsSignalPlanCount == 1 && summary.computeWaitPlanCount == 1,
-			"Cross-queue use of the same mip must signal and wait!");
+			"Cross-queue storage access to the same mip must signal and wait!");
+		CHECK_TRUE(summary.graphicsReleaseBarrierCount == 1 && summary.computeAcquireBarrierCount == 1,
+			"Cross-queue storage access to the same mip must release and acquire ownership!");
 	}
 
 	void TestGraphicsToComputeImageDependencyBuildsCrossQueueSync()
@@ -1455,27 +1652,28 @@ namespace
 
 	void TestRenderGraphCrossQueueReleaseFollowsLastSourceRead()
 	{
+		using AccessMode = RenderGraph::AccessMode;
 		for (const bool addGraphicsReader : {false, true})
 		{
 			RenderGraph graph;
 			RenderGraph::BufferInfo buffer;
 			buffer.SetSize(256);
-			buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+			buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 			graph.AddBuffer("shared", buffer);
 
 			RenderGraph::GraphicsPassInfo writer;
-			writer.AddDescriptorStorageBuffer("shared", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+			writer.AddDescriptorStorageBuffer("shared", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, AccessMode::Write);
 			graph.AddPass("write", writer);
 			if (addGraphicsReader)
 			{
 				RenderGraph::GraphicsPassInfo reader;
-				reader.AddDescriptorUniformBuffer("shared", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+				reader.AddDescriptorStorageBuffer("shared", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, AccessMode::Read);
 				reader.SetNeverCull();
 				graph.AddPass("graphics_read", reader);
 			}
 
 			RenderGraph::ComputePassInfo reader;
-			reader.AddDescriptorUniformBuffer("shared", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+			reader.AddDescriptorStorageBuffer("shared", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, AccessMode::Read);
 			reader.SetNeverCull();
 			graph.AddPass("compute_read", reader);
 
@@ -1508,6 +1706,10 @@ namespace
 						if (barrier.buffer != shared)
 							continue;
 						CHECK_TRUE(writerScheduled, "Graphics must write the buffer before releasing it!");
+						const auto masks = plan.GetBarrierMasks(barrier);
+						CHECK_TRUE((masks.srcAccessMask & VK_ACCESS_SHADER_WRITE_BIT) != 0 &&
+							masks.dstAccessMask == VK_ACCESS_SHADER_READ_BIT,
+							"The handoff must make the storage write visible to the destination storage reader!");
 						bufferReleased = true;
 						bufferReleasedEarly |= addGraphicsReader && !graphicsReaderScheduled;
 					}
@@ -1654,13 +1856,61 @@ namespace
 		CHECK_TRUE(names[1] == "output", "The external output pass should be scheduled!");
 	}
 
+	void TestStorageOverwriteCulling()
+	{
+		using AccessMode = RenderGraph::AccessMode;
+		constexpr auto stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		for (const bool useImage : {false, true})
+		{
+			for (const auto overwriteMode : {AccessMode::Write, AccessMode::ReadWrite})
+			{
+				RenderGraph graph;
+				if (useImage)
+				{
+					RenderGraph::ImageInfo image;
+					image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT);
+					graph.AddImage("data", image);
+				}
+				else
+				{
+					RenderGraph::BufferInfo buffer;
+					buffer.SetSize(256);
+					buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+					graph.AddBuffer("data", buffer);
+				}
+				auto addPass = [&](const char* name, AccessMode mode, bool keep = false)
+				{
+					RenderGraph::ComputePassInfo pass;
+					if (useImage)
+						pass.AddStorageImage("data", stage, {}, mode);
+					else
+						pass.AddDescriptorStorageBuffer("data", stage, mode);
+					pass.SetNeverCull(keep);
+					graph.AddPass(name, pass);
+				};
+				addPass("initialize", AccessMode::ReadWrite);
+				addPass("unused_read", AccessMode::Read);
+				addPass("overwrite", overwriteMode);
+				addPass("consume", AccessMode::Read, true);
+				graph.Build();
+
+				const auto names = RenderGraphTestProbe::GetScheduledPassNames(graph);
+				const std::vector<std::string> expected = overwriteMode == AccessMode::Write
+					? std::vector<std::string>{"overwrite", "consume"}
+					: std::vector<std::string>{"initialize", "overwrite", "consume"};
+				CHECK_TRUE(names == expected,
+					"A storage overwrite keeps the previous producer only when it reads the previous value!");
+			}
+		}
+	}
+
 	void TestNonOverlappingInternalBuffersAliasByDefault()
 	{
 		RenderGraph graph;
 
 		RenderGraph::BufferInfo scratch;
 		scratch.SetSize(256);
-		scratch.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+		scratch.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 		graph.AddBuffer("scratch_a", scratch);
 		graph.AddBuffer("scratch_b", scratch);
 
@@ -1669,20 +1919,20 @@ namespace
 		graph.AddBuffer("output", output);
 
 		RenderGraph::ComputePassInfo writeA;
-		writeA.AddDescriptorStorageBuffer("scratch_a", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		writeA.AddDescriptorStorageBuffer("scratch_a", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, RenderGraph::AccessMode::Write);
 		graph.AddPass("write_a", writeA);
 
 		RenderGraph::ComputePassInfo readA;
-		readA.AddDescriptorUniformBuffer("scratch_a", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		readA.AddDescriptorStorageBuffer("scratch_a", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, RenderGraph::AccessMode::Read);
 		readA.AddDescriptorStorageBuffer("output", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 		graph.AddPass("read_a", readA);
 
 		RenderGraph::ComputePassInfo writeB;
-		writeB.AddDescriptorStorageBuffer("scratch_b", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		writeB.AddDescriptorStorageBuffer("scratch_b", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, RenderGraph::AccessMode::Write);
 		graph.AddPass("write_b", writeB);
 
 		RenderGraph::ComputePassInfo readB;
-		readB.AddDescriptorUniformBuffer("scratch_b", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		readB.AddDescriptorStorageBuffer("scratch_b", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, RenderGraph::AccessMode::Read);
 		readB.AddDescriptorStorageBuffer("output", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 		graph.AddPass("read_b", readB);
 
@@ -2453,6 +2703,8 @@ auto main(int argc, char** argv) -> int
 		TestRenderGraphInvalidImageSubresources();
 		TestRenderGraphExternalImageLayouts();
 		TestRenderGraphExternalImageReaderScopes();
+		TestExternalStorageBufferReaderScopes();
+		TestExternalStorageBufferWriteAfterRead();
 		TestRenderGraphWriteAfterRead();
 #if defined(VK_EXT_mesh_shader)
 		TestRenderGraphGraphicsStageOrder();
@@ -2463,6 +2715,8 @@ auto main(int argc, char** argv) -> int
 		TestInternalSampledImageRequiresWriter();
 		TestInternalAttachmentLoadRequiresWriter();
 		TestInternalStorageImageCanBeFirstWriter();
+		TestExplicitStorageAccessScopes();
+		TestInternalStorageReadsRequireInitializedResources();
 		TestImageSubresourceBarrierUsesMipRange();
 		TestInternalImageReadFromUntouchedMipStillFails();
 		TestExternalImageRejectsAccessFromAnotherQueue();
@@ -2475,6 +2729,7 @@ auto main(int argc, char** argv) -> int
 		TestRenderGraphDeadScratchBaseline();
 		TestNeverCullPassWithoutExternalUsageIsScheduled();
 		TestCullKeepsExternalUsageDependencies();
+		TestStorageOverwriteCulling();
 		TestNonOverlappingInternalBuffersAliasByDefault();
 		TestAliasingMaterializationPreservesLogicalInputs();
 		TestOverlappingInternalBuffersDoNotAlias();

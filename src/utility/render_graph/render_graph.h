@@ -30,6 +30,13 @@ public:
 		COMPUTE,
 	};
 
+	enum class AccessMode
+	{
+		Read,
+		Write,
+		ReadWrite,
+	};
+
 	struct ImageSubresourceRange
 	{
 		ImageSubresourceRange() = default;
@@ -144,6 +151,7 @@ private:
 		VkAccessFlags2 extraSrcAccess = 0;
 		VkPipelineStageFlags2 extraDstStage = 0;
 		VkAccessFlags2 extraDstAccess = 0;
+		PassIndex firstGraphWrite = INVALID_INDEX;
 	};
 
 	struct BarrierMasks
@@ -325,7 +333,6 @@ private:
 		{
 			PassIndex pass = INVALID_INDEX;
 			ImageSubresourceRange subresourceRange;
-			ResourceUsageType type = ResourceUsageType::SAMPLED_IMAGE;
 			VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 			VkPipelineStageFlags2 stage = 0;
 			VkAccessFlags2 access = 0;
@@ -338,7 +345,6 @@ private:
 			ImageUsageRef(PassIndex inPass, const ImageUsage& inUsage)
 				: pass(inPass),
 				subresourceRange(inUsage.subresourceRange),
-				type(inUsage.type),
 				layout(inUsage.layout),
 				stage(inUsage.stage),
 				access(inUsage.access),
@@ -588,10 +594,14 @@ public:
 			const ImageSubresourceRange& inRange = {});
 		void AddStorageImage(
 			const std::string& inName,
-			VkPipelineStageFlags2 inWriteStage,
-			const ImageSubresourceRange& inRange = {});
+			VkPipelineStageFlags2 inStage,
+			const ImageSubresourceRange& inRange = {},
+			AccessMode inAccessMode = AccessMode::ReadWrite);
 		void AddDescriptorUniformBuffer(const std::string& inName, VkPipelineStageFlags2 inReadStage);
-		void AddDescriptorStorageBuffer(const std::string& inName, VkPipelineStageFlags2 inWriteStage);
+		void AddDescriptorStorageBuffer(
+			const std::string& inName,
+			VkPipelineStageFlags2 inStage,
+			AccessMode inAccessMode = AccessMode::ReadWrite);
 
 	private:
 		virtual auto GetType() const-> PassType = 0;
@@ -665,7 +675,8 @@ private:
 	auto _GetPassIndex(const std::string& inName) const->PassIndex;
 	void _InvalidateBuild();
 	auto _CreateBuildContext() const->BuildContext;
-	void _LinkPasses(BuildContext& inContext) const;
+	void _ResolvePassUsages(BuildContext& inoutContext) const;
+	void _BuildPassDependencies(BuildContext& inoutContext, bool inForCulling) const;
 	void _CullPasses(BuildContext& inContext) const;
 	void _BuildScheduleAndBatches(BuildContext& inContext, BuildResult& inoutResult) const;
 	auto _OrderCrossQueueAccesses(BuildContext& inoutContext, const BuildResult& inSchedule) const -> bool;

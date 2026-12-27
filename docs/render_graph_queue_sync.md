@@ -27,6 +27,28 @@ RenderGraph 的跨 queue 同步分为两类：
 
 同步使用 binary semaphore，不依赖 timeline semaphore。底层 semaphore 由 `SubmissionManager` 分配，并根据 submission frontier 延迟回收。
 
+## Storage 访问模式
+
+按 shader 对资源的实际访问声明 `RenderGraph::AccessMode`。`Read` 读取已有内容，
+`Write` 写入且无需已有内容，`ReadWrite` 同时声明读取和写入。省略模式时使用
+`ReadWrite`。Storage Image 在三种模式下都使用 `VK_IMAGE_LAYOUT_GENERAL`。
+
+```cpp
+using AccessMode = RenderGraph::AccessMode;
+pass.AddStorageImage("source", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, {}, AccessMode::Read);
+pass.AddDescriptorStorageBuffer("result", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, AccessMode::Write);
+```
+
+Image 的第三个参数仍为子资源范围。传入 `{}` 使用默认范围。Buffer 的模式作用于整个资源。
+对于只读访问，内部资源必须有在调度中先执行的写入。对 Image，这个要求适用于声明范围内的每个
+mip level 和 array layer。同一 pass 对同一范围的 `Read` 和 `Write` 声明合并为 `ReadWrite`。
+内部资源的首次 `ReadWrite` 可以负责初始化，shader 必须先初始化它随后读取的内容。
+外部资源的初始内容由调用者提供。
+
+用 `Write` 声明覆盖写入时，本次写入必须提供声明范围内后续 pass 所需的全部内容。之前仅为
+同一范围提供旧值的内部 pass 可以被裁剪。如果后续 pass 还需要范围内保留的旧值，使用
+`ReadWrite`。仍然活跃的访问会按数据依赖和队列所有权要求同步。
+
 ## 内部资源的队列所有权
 
 `Build()` 按逻辑队列排列独占资源的交接，不读取 Device 的队列族。交接发生在源队列的最后一次访问之后、目标队列的第一次访问之前。Buffer 以整个资源为单位，Image 以 mip level 和 array layer 为单位。一次交接可覆盖目标队列随后对该资源的多次读取。
