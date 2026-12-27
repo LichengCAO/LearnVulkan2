@@ -242,9 +242,9 @@ struct CommandBuffer::BindingCommand final : Command
 		{
 			auto& device = MyDevice::GetInstance();
 			uint32_t count = 0;
-			vkGetPhysicalDeviceQueueFamilyProperties(device.vkPhysicalDevice, &count, nullptr);
+			vkGetPhysicalDeviceQueueFamilyProperties(device.GetVkPhysicalDevice(), &count, nullptr);
 			std::vector<VkQueueFamilyProperties> families(count);
-			vkGetPhysicalDeviceQueueFamilyProperties(device.vkPhysicalDevice, &count, families.data());
+			vkGetPhysicalDeviceQueueFamilyProperties(device.GetVkPhysicalDevice(), &count, families.data());
 			const auto family = device.GetQueueFamilyIndexOfType(queue);
 			CHECK_TRUE(family < count && (families[family].queueFlags & VK_QUEUE_COMPUTE_BIT),
 			    "Ray tracing requires a compute-capable queue family!");

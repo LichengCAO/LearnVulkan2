@@ -23,8 +23,8 @@ MemoryAllocator::MemoryAllocator()
 	MyDevice& device = MyDevice::GetInstance();
 	VmaVulkanFunctions volkFuncs{};
 	
-	CHECK_TRUE(device.vkDevice != VK_NULL_HANDLE && device.vkInstance != VK_NULL_HANDLE &&
-		device.vkPhysicalDevice != VK_NULL_HANDLE, "MemoryAllocator requires an initialized Device!");
+	CHECK_TRUE(device.GetVkDevice() != VK_NULL_HANDLE && device.GetVkInstance() != VK_NULL_HANDLE &&
+		device.GetVkPhysicalDevice() != VK_NULL_HANDLE, "MemoryAllocator requires an initialized Device!");
 
 	volkFuncs.vkAllocateMemory = vkAllocateMemory;
 	volkFuncs.vkBindBufferMemory = vkBindBufferMemory;
@@ -47,16 +47,16 @@ MemoryAllocator::MemoryAllocator()
 	volkFuncs.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
 	//"VmaVulkanFunctions::vkGetInstanceProcAddr and vkGetDeviceProcAddr as VmaAllocatorCreateInfo::pVulkanFunctions
 
-	createInfo.device = device.vkDevice;
+	createInfo.device = device.GetVkDevice();
 	createInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT; // https://gpuopen-librariesandsdks.github.io/VulkanMemoryAllocator/html/enabling_buffer_device_address.html
-	createInfo.instance = device.vkInstance;
-	createInfo.physicalDevice = device.vkPhysicalDevice;
+	createInfo.instance = device.GetVkInstance();
+	createInfo.physicalDevice = device.GetVkPhysicalDevice();
 	createInfo.pVulkanFunctions = &volkFuncs;
 
 	VmaAllocator allocator = nullptr;
 	VK_CHECK(vmaCreateAllocator(&createInfo, &allocator), "Failed to create memory allocator!");
 	m_vmaAllocator = allocator;
-	m_device = device.vkDevice;
+	m_device = device.GetVkDevice();
 }
 
 MemoryAllocator::~MemoryAllocator()

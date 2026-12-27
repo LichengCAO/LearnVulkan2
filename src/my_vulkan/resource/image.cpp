@@ -15,7 +15,7 @@ void Image::Create(const ImageCreateInfo& inCreateInfo)
 	VkImageCreateInfo imageInfo{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	auto& device = MyDevice::GetInstance();
 	auto* allocator = device.GetMemoryAllocator();
-	CHECK_TRUE(device.vkDevice != VK_NULL_HANDLE && allocator && allocator->IsValid(), "Image requires initialized Device and allocator!");
+	CHECK_TRUE(device.GetVkDevice() != VK_NULL_HANDLE && allocator && allocator->IsValid(), "Image requires initialized Device and allocator!");
 	Information infoToFill{};
 	VkExtent2D swapchainSize{};
 	if (!inCreateInfo.m_optWidth || !inCreateInfo.m_optHeight) swapchainSize = device.GetSwapchainExtent();
@@ -59,7 +59,7 @@ void Image::Create(const ImageCreateInfo& inCreateInfo)
 	infoToFill.isSwapchainImage = false;
 	infoToFill.memoryProperty = inCreateInfo.m_optMemoryProperty.value_or(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 	auto storage = std::make_unique<VulkanDetail::ImageStorage>();
-	storage->device = device.vkDevice;
+	storage->device = device.GetVkDevice();
 	VkImage native = VK_NULL_HANDLE;
 	VK_CHECK(vkCreateImage(storage->device, &imageInfo, nullptr, &native), "Failed to create image!");
 	storage->image = native;
@@ -91,7 +91,7 @@ void Image::_ImportSwapchain(VkImage inImage, VkImageUsageFlags inUsage, VkForma
 	infoToFill.width = inExtent.width;
 
 	auto storage = std::make_unique<VulkanDetail::ImageStorage>();
-	storage->device = MyDevice::GetInstance().vkDevice;
+	storage->device = MyDevice::GetInstance().GetVkDevice();
 	storage->image = inImage;
 	storage->generation = inOwner;
 	auto resource = MakeIntrusive<VulkanDetail::ImageResource>(std::move(storage));

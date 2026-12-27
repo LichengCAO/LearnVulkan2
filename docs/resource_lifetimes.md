@@ -57,6 +57,45 @@ direct callers. Built-in recording workers use prepared handles. Compute and
 ray tracing getters read stored handles. Keep Programs and resources alive for
 their uses and synchronize any application callbacks separately.
 
+### Device creation and borrowed Vulkan handles
+
+`MyDevice` remains the public entry point. Its private `CoreOwner` value
+keeps the Vulkan instance, surface, selected physical device, logical device,
+dispatch table, properties, negotiated features, queues and family indices
+together. The handle getters read the vk-bootstrap objects directly.
+The window owns GLFW callbacks and the swapchain owns its current generation.
+Replacing a swapchain leaves the core handles unchanged.
+
+**Source compatibility.** Replace direct field reads as follows and rebuild
+consumers. Assigning handles or changing family indices through the facade
+is no longer supported. The existing `GetVkDevice()` is now `const noexcept`.
+Update any explicitly typed pointer to that member or use
+`auto getter = &MyDevice::GetVkDevice;`.
+
+| Former expression | Replacement | Result |
+| --- | --- | --- |
+| `device.vkInstance` | `device.GetVkInstance()` | `VkInstance` |
+| `device.vkSurface` | `device.GetVkSurface()` | `VkSurfaceKHR` |
+| `device.vkPhysicalDevice` | `device.GetVkPhysicalDevice()` | `VkPhysicalDevice` |
+| `device.vkDevice` | `device.GetVkDevice()` | `VkDevice` |
+| `device.queueFamilyIndices` | `device.GetQueueFamilyIndices()` | `const MyDevice::QueueFamilyIndices&` |
+
+On the main thread, `Create()` initializes Volk and the window, creates
+the core, sets up allocators and caches, then creates the swapchain.
+Repeated creation of a live Device does nothing. Setup and rollback are
+synchronous. Before creation, after failed creation and after `Destroy()`,
+the four getters return null handles and the family indices are empty.
+Failure permits retry.
+
+Use handles only during the successful Device lifetime that supplied them.
+Copies neither retain the Device nor change when it is destroyed. A saved
+value can still be non-null after teardown. The family reference views the
+Device's current state. Copy the indices for a snapshot and reacquire them
+for a new Device lifetime. Getters perform no synchronization. Keep the
+Device stable during reads and follow the existing
+[queue synchronization rules](#queue-synchronization-and-default-inline-execution)
+when calling Vulkan directly.
+
 ### Device teardown
 
 First `GetInstance()` initializes the singleton without locking. Serialize
@@ -70,7 +109,9 @@ this lifetime.
 releases the inline executor, descriptor set layout cache, swapchain wrappers
 and Device generation reference, ray tracing, compute and graphics pipelines,
 modules, pipeline layouts, rendering cache, samplers and VMA before destroying
-the native Device. It does not wait for the GPU or drain other owners' pools.
+the native Device. It then destroys the surface and instance before releasing
+the window and terminating GLFW. It does not wait for the GPU or drain other
+owners' pools.
 The rendering cache still takes its mutex. Other cache teardown relies on
 caller exclusion. Old borrowed handles become unusable even if a recreated
 Device returns the same values.

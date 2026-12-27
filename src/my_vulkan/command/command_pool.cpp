@@ -63,7 +63,7 @@ auto CommandPool::Create(const CommandPoolCreateInfo& inCreateInfo)->void
 	CHECK_TRUE(m_vkCommandPool == VK_NULL_HANDLE, "Command pool already created!");
 
 	auto& device = MyDevice::GetInstance();
-	const VkDevice vkDevice = device.vkDevice;
+	const VkDevice vkDevice = device.GetVkDevice();
 	CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Command pool requires an available device!");
 	const uint32_t queueFamilyIndex = device.GetQueueFamilyIndexOfType(inCreateInfo.m_queueFamilyType);
 	CHECK_TRUE(queueFamilyIndex != VK_QUEUE_FAMILY_IGNORED, "Invalid command pool queue family index!");

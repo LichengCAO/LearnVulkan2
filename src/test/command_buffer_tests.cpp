@@ -7,6 +7,7 @@
 #include "my_vulkan/pipeline/framebuffer_desc.h"
 #include "my_vulkan/allocator/private/render_target_cache.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include <cstring>
 #include <source_location>
 #include "my_vulkan/resource/private/buffer_storage.h"
@@ -119,11 +120,11 @@ struct CommandBufferTestProbe
         NativeRenderTargetHooks()
         {
             auto& instance = MyDevice::GetInstance();
-            device = instance.vkDevice;
+            device = instance.GetVkDevice();
             cache = std::move(instance.m_uptrRenderTargetCache);
-            instance.vkDevice = Handle<VkDevice>(1);
+            DeviceCoreTestProbe::Device(instance) = Handle<VkDevice>(1);
             instance.m_uptrRenderTargetCache = std::make_unique<VulkanDetail::RenderTargetCache>();
-            instance.m_uptrRenderTargetCache->Create(instance.vkDevice);
+            instance.m_uptrRenderTargetCache->Create(instance.GetVkDevice());
             activeRenderTargetHooks = this;
             vkCreateRenderPass = _CreateRenderPass;
             vkDestroyRenderPass = _DestroyRenderPass;
@@ -137,7 +138,7 @@ struct CommandBufferTestProbe
             auto& instance = MyDevice::GetInstance();
             instance.m_uptrRenderTargetCache.reset();
             instance.m_uptrRenderTargetCache = std::move(cache);
-            instance.vkDevice = device;
+            DeviceCoreTestProbe::Device(instance) = device;
             vkCreateRenderPass = createRenderPass;
             vkDestroyRenderPass = destroyRenderPass;
             vkCreateFramebuffer = createFramebuffer;
@@ -173,35 +174,35 @@ struct CommandBufferTestProbe
     static auto Count(const CommandBuffer& inBuffer) -> size_t { return inBuffer.m_commands.size(); }
     struct ClusterQueueState
     {
-        VkPhysicalDevice previousDevice = MyDevice::GetInstance().vkPhysicalDevice;
-        MyDevice::QueueFamilyIndices previousIndices = MyDevice::GetInstance().queueFamilyIndices;
-        bool previousFeature = MyDevice::GetInstance().m_clusterAccelerationStructureEnabled;
-        uint32_t previousRevision = MyDevice::GetInstance().m_clusterAccelerationStructureRevision;
+        VkPhysicalDevice previousDevice = MyDevice::GetInstance().GetVkPhysicalDevice();
+        MyDevice::QueueFamilyIndices previousIndices = MyDevice::GetInstance().GetQueueFamilyIndices();
+        bool previousFeature = MyDevice::GetInstance().m_core.clusterAccelerationStructureEnabled;
+        uint32_t previousRevision = MyDevice::GetInstance().m_core.clusterAccelerationStructureRevision;
         ClusterQueueState()
         {
             auto& device = MyDevice::GetInstance();
-            device.vkPhysicalDevice = Handle<VkPhysicalDevice>(1);
-            device.m_clusterAccelerationStructureEnabled = true;
-            device.m_clusterAccelerationStructureRevision = 3;
-            device.queueFamilyIndices.graphicsFamily = 0;
-            device.queueFamilyIndices.graphicsAndComputeFamily = 0;
-            device.queueFamilyIndices.transferFamily = 0;
+            DeviceCoreTestProbe::PhysicalDevice(device) = Handle<VkPhysicalDevice>(1);
+            device.m_core.clusterAccelerationStructureEnabled = true;
+            device.m_core.clusterAccelerationStructureRevision = 3;
+            DeviceCoreTestProbe::Families(device).graphicsFamily = 0;
+            DeviceCoreTestProbe::Families(device).graphicsAndComputeFamily = 0;
+            DeviceCoreTestProbe::Families(device).transferFamily = 0;
         }
         void SetFeatureEnabled(bool inEnabled)
         {
-            MyDevice::GetInstance().m_clusterAccelerationStructureEnabled = inEnabled;
+            MyDevice::GetInstance().m_core.clusterAccelerationStructureEnabled = inEnabled;
         }
         void SetClusterRevision(uint32_t inRevision)
         {
-            MyDevice::GetInstance().m_clusterAccelerationStructureRevision = inRevision;
+            MyDevice::GetInstance().m_core.clusterAccelerationStructureRevision = inRevision;
         }
         ~ClusterQueueState()
         {
             auto& device = MyDevice::GetInstance();
-            device.vkPhysicalDevice = previousDevice;
-            device.queueFamilyIndices = previousIndices;
-            device.m_clusterAccelerationStructureEnabled = previousFeature;
-            device.m_clusterAccelerationStructureRevision = previousRevision;
+            DeviceCoreTestProbe::PhysicalDevice(device) = previousDevice;
+            DeviceCoreTestProbe::Families(device) = previousIndices;
+            device.m_core.clusterAccelerationStructureEnabled = previousFeature;
+            device.m_core.clusterAccelerationStructureRevision = previousRevision;
         }
     };
     static void ValidateClusterQueue(const CommandBuffer& inBuffer, QueueFamilyType inQueue)

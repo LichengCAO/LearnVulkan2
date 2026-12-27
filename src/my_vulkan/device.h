@@ -64,6 +64,7 @@ class MyDevice final
 	friend struct InlineExecutionTestProbe;
 	friend struct SwapchainTestProbe;
 	friend struct WindowTestProbe;
+	friend struct DeviceCoreTestProbe;
 	friend class SubmissionManager;
 	friend class Buffer;
 	friend class CommandBuffer;
@@ -88,23 +89,23 @@ class MyDevice final
     friend void ShaderDetail::CreateStages(const ShaderDetail::FinalizedShaders&,
         std::vector<std::unique_ptr<ShaderModule>>&, std::vector<VkPipelineShaderStageCreateInfo>&);
 	friend class BeginRenderPassCommand;
-private:
+public:
 	struct QueueFamilyIndices
 	{
 		std::optional<uint32_t> graphicsFamily;
 		std::optional<uint32_t> presentFamily;
 		std::optional<uint32_t> graphicsAndComputeFamily;
 		std::optional<uint32_t> transferFamily;
-		bool isComplete()
+		auto isComplete() const noexcept -> bool
 		{
-			bool ok1 = graphicsFamily.has_value()
+			return graphicsFamily.has_value()
 				&& presentFamily.has_value()
 				&& graphicsAndComputeFamily.has_value()
 				&& transferFamily.has_value();
-			return ok1;
 		}
 	};
 
+private:
 	// GLFW stores this object's address for callbacks. Keep it stable for the
 	// entire window lifetime, including synchronous event delivery.
 	struct WindowOwner
@@ -129,6 +130,35 @@ private:
 		auto GetTime() const -> double;
 	};
 
+	// Keep the window alive through surface destruction and the native device
+	// alive through all swapchain, cache and allocator cleanup.
+	struct CoreOwner
+	{
+		vkb::Instance instance;
+		vkb::Device device;
+		vkb::DispatchTable dispatchTable;
+		QueueFamilyIndices familyIndices;
+		VkQueue presentQueue = VK_NULL_HANDLE;
+		VkQueue graphicsQueue = VK_NULL_HANDLE;
+		VkQueue computeQueue = VK_NULL_HANDLE;
+		VkQueue transferQueue = VK_NULL_HANDLE;
+		VkPhysicalDeviceRayTracingPipelinePropertiesKHR rayTracingProperties{
+			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR };
+		bool clusterAccelerationStructureEnabled = false;
+		uint32_t clusterAccelerationStructureRevision = 0;
+		bool partitionedAccelerationStructureEnabled = false;
+
+		CoreOwner() = default;
+		CoreOwner(const CoreOwner&) = delete;
+
+		static void InitializeVolk();
+		void Create(GLFWwindow* window);
+		void Destroy() noexcept;
+
+	private:
+		auto operator=(CoreOwner&&) -> CoreOwner& = default;
+	};
+
 	struct SwapchainOwner
 	{
 		// Generation outlives the wrappers even when a pending replacement unwinds.
@@ -148,26 +178,13 @@ private:
 	static std::unique_ptr<MyDevice> s_uptrInstance;
 
 	WindowOwner			m_window;
-	vkb::Instance		m_instance;
-	vkb::PhysicalDevice m_physicalDevice;
-	VkPhysicalDeviceProperties m_cachedPhysicalDeviceProperties{};
-	VkPhysicalDeviceRayTracingPipelinePropertiesKHR m_cachedRayTracingProperties{
-		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR };
-	vkb::Device			m_device;
-	vkb::DispatchTable	m_dispatchTable;
+	CoreOwner			m_core;
 	SwapchainOwner		m_swapchain;
-	VkQueue				m_vkPresentQueue = VK_NULL_HANDLE;
-	VkQueue				m_vkGraphicsQueue = VK_NULL_HANDLE;
-	VkQueue				m_vkComputeQueue = VK_NULL_HANDLE;
-	VkQueue				m_vkTransferQueue = VK_NULL_HANDLE;
 	mutable std::array<std::mutex, 4> m_queueHostMutexes;
 	struct InlineExecution;
 	std::mutex m_inlineExecutionMutex;
 	std::unique_ptr<InlineExecution> m_inlineExecution;
 	bool				m_initialized = false;
-	bool m_clusterAccelerationStructureEnabled = false;
-	uint32_t m_clusterAccelerationStructureRevision = 0;
-	bool m_partitionedAccelerationStructureEnabled = false;
 	std::unique_ptr<MemoryAllocator> m_uptrMemoryAllocator;
 	std::unique_ptr<DescriptorSetLayoutAllocator> m_uptrDescriptorSetLayoutAllocator;
 	std::mutex m_renderTargetCacheMutex;
@@ -189,16 +206,6 @@ private:
 	void _DestroyInlineExecution() noexcept;
 	void _RequireComputeBuildQueue(QueueFamilyType inQueue) const;
 
-	std::vector<const char*> _GetInstanceRequiredExtensions() const;
-	QueueFamilyIndices		 _GetQueueFamilyIndices(VkPhysicalDevice physicalDevice) const;
-
-	void _InitVolk();
-	void _CreateInstance();
-	void _CreateSurface();
-	void _SelectPhysicalDevice();
-	auto _EnableClusterAccelerationStructureIfSupported() -> uint32_t;
-	auto _EnablePartitionedAccelerationStructureIfSupported() -> bool;
-	void _CreateLogicalDevice();
 	void _CreateDescriptorSetLayoutAllocator();
 	void _DestroyDescriptorSetLayoutAllocator();
 	void _CreateRenderTargetCache();
@@ -222,20 +229,15 @@ private:
 	void _CreateSamplerAllocator();
 	void _DestroySamplerAllocator();
 
-	// Add required extensions to the device, before select physical device
-	void _AddBaseExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const;
-	void _AddRayTracingExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const;
-	void _AddMeshShaderExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const;
-	void _AddRayQueryExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const;
-	void _AddBindlessExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const;
-
 public:
-	VkInstance			vkInstance = VK_NULL_HANDLE;
-	VkSurfaceKHR		vkSurface = VK_NULL_HANDLE;
-	VkPhysicalDevice	vkPhysicalDevice = VK_NULL_HANDLE;
-	VkDevice			vkDevice = VK_NULL_HANDLE;
-	QueueFamilyIndices	queueFamilyIndices{};
-	
+	// Borrowed until Device teardown. Getters do not retain resources or
+	// synchronize access with Create/Destroy. Copy indices to save a snapshot.
+	auto GetVkInstance() const noexcept -> VkInstance { return m_core.instance.instance; }
+	auto GetVkSurface() const noexcept -> VkSurfaceKHR { return m_core.device.surface; }
+	auto GetVkPhysicalDevice() const noexcept -> VkPhysicalDevice { return m_core.device.physical_device.physical_device; }
+	auto GetVkDevice() const noexcept -> VkDevice { return m_core.device.device; }
+	auto GetQueueFamilyIndices() const noexcept -> const QueueFamilyIndices& { return m_core.familyIndices; }
+
 	~MyDevice();
 
 	void Create();
@@ -260,9 +262,9 @@ public:
 	
 	auto GetSwapchainExtent() const -> VkExtent2D;
 	
-	VkFormat FindSupportFormat(const std::vector<VkFormat>& candidates, VkImageTiling tilling, VkFormatFeatureFlags features) const;
+	auto FindSupportFormat(const std::vector<VkFormat>& candidates, VkImageTiling tilling, VkFormatFeatureFlags features) const -> VkFormat;
 	
-	VkFormat GetDepthFormat() const;
+	auto GetDepthFormat() const -> VkFormat;
 	
 	auto GetSwapchainFormat() const -> VkFormat;
 	
@@ -273,7 +275,7 @@ public:
 	// Get time, in seconds
 	auto GetTime() const -> double;
 
-	MemoryAllocator* GetMemoryAllocator();
+	auto GetMemoryAllocator() -> MemoryAllocator*;
 
 	// Synchronous creation and publication are internally serialized by a dedicated
 	// render-target cache mutex. Inputs must remain stable; RenderPassDesc must be
@@ -329,13 +331,13 @@ public:
 
 	// Get queue family index by the function,
 	// https://github.com/KhronosGroup/Vulkan-Guide/blob/main/chapters/queues.adoc
-	uint32_t GetQueueFamilyIndexOfType(QueueFamilyType inType) const;
+	auto GetQueueFamilyIndexOfType(QueueFamilyType inType) const -> uint32_t;
 
 	// Borrowed native queue. Callers of raw Vulkan queue functions must externally
 	// exclude conflicting RHI access, including submission, present and WaitIdle.
-	VkQueue GetQueueOfType(QueueFamilyType inType) const;
+	auto GetQueueOfType(QueueFamilyType inType) const -> VkQueue;
 
-	VkQueue GetQueueByQueueFamilyIndex(uint32_t inQueueFamilyIndex) const;
+	auto GetQueueByQueueFamilyIndex(uint32_t inQueueFamilyIndex) const -> VkQueue;
 
 	// Get queue family index by VkCommandPool handle
 
@@ -345,67 +347,65 @@ public:
 	void GetPhysicalDeviceRayTracingProperties(VkPhysicalDeviceRayTracingPipelinePropertiesKHR& outProperties) const;
 	auto GetCachedPhysicalDeviceProperties() const -> const VkPhysicalDeviceProperties&;
 
-	auto GetVkDevice()->VkDevice { return vkDevice; };
-
 #pragma region VulkanFunctions
 	// Thin wraps for device Vulkan functions
 	//---------------------------------------------
 	// Create a VkFence, _pCreateInfo is optional, if it's not nullptr, VkFence will be created based on it
-	VkFence CreateVkFence(
+	auto CreateVkFence(
 		VkFenceCreateFlags inFlags = VK_FENCE_CREATE_SIGNALED_BIT, 
 		const void* inNextPtr = nullptr, 
-		const VkAllocationCallbacks* inCallbacks = nullptr);
+		const VkAllocationCallbacks* inCallbacks = nullptr) -> VkFence;
 
 	// Destroy _fence on device, set it to VK_NULL_HANDLE
 	void DestroyVkFence(VkFence& _fence);
 
 	// Create a VkSemaphore, _pCreateInfo is optional, if it's not nullptr, VkSemaphore will be created based on it
-	VkSemaphore CreateVkSemaphore(const VkSemaphoreCreateInfo* _pCreateInfo = nullptr);
+	auto CreateVkSemaphore(const VkSemaphoreCreateInfo* _pCreateInfo = nullptr) -> VkSemaphore;
 
 	// Destroy _semaphore on device, set it to VK_NULL_HANDLE
 	void DestroyVkSemaphore(VkSemaphore& _semaphore);
 
 	// Allocate VkCommandBuffer
-	VkCommandBuffer AllocateCommandBuffer(
+	auto AllocateCommandBuffer(
 		VkCommandPool inCommandPool, 
 		VkCommandBufferLevel inBufferLevel = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-		const void* inNextPtr = nullptr);
+		const void* inNextPtr = nullptr) -> VkCommandBuffer;
 
 	void FreeCommandBuffer(VkCommandPool inCommandPool, VkCommandBuffer inCommandBuffer);
 
-	VkDescriptorSetLayout CreateDescriptorSetLayout(
+	auto CreateDescriptorSetLayout(
 		const VkDescriptorSetLayoutCreateInfo& inCreateInfo, 
-		const VkAllocationCallbacks* inCallbacks = nullptr);
+		const VkAllocationCallbacks* inCallbacks = nullptr) -> VkDescriptorSetLayout;
 
 	void DestroyDescriptorSetLayout(
 		VkDescriptorSetLayout inDescriptorSetLayout,
 		const VkAllocationCallbacks* inCallbacks = nullptr);
 
-	VkDescriptorPool CreateDescriptorPool(
+	auto CreateDescriptorPool(
 		const VkDescriptorPoolCreateInfo& inCreateInfo,
-		const VkAllocationCallbacks* inCallbacks = nullptr);
+		const VkAllocationCallbacks* inCallbacks = nullptr) -> VkDescriptorPool;
 	
-	VkDescriptorPool CreateDescriptorPool(
+	auto CreateDescriptorPool(
 		const VkDescriptorPoolCreateInfo& inCreateInfo,
 		VkResult& outResult,
-		const VkAllocationCallbacks* inCallbacks = nullptr);
+		const VkAllocationCallbacks* inCallbacks = nullptr) -> VkDescriptorPool;
 
 	void DestroyDescriptorPool(
 		VkDescriptorPool inPoolToDestroy, 
 		const VkAllocationCallbacks* pCallbacks = nullptr);
 
-	VkDescriptorSet AllocateDescriptorSet(
+	auto AllocateDescriptorSet(
 		VkDescriptorSetLayout inLayout,
 		VkDescriptorPool inPool,
-		const void* inNextPtr = nullptr);
+		const void* inNextPtr = nullptr) -> VkDescriptorSet;
 	
-	VkDescriptorSet AllocateDescriptorSet(
+	auto AllocateDescriptorSet(
 		VkDescriptorSetLayout inLayout,
 		VkDescriptorPool inPool,
 		VkResult& outResult,
-		const void* inNextPtr = nullptr);
+		const void* inNextPtr = nullptr) -> VkDescriptorSet;
 
-	VkResult ResetDescriptorPool(VkDescriptorPool inDescriptorPool, VkDescriptorPoolResetFlags inFlags = 0);
+	auto ResetDescriptorPool(VkDescriptorPool inDescriptorPool, VkDescriptorPoolResetFlags inFlags = 0) -> VkResult;
 	auto FreeDescriptorSet(VkDescriptorPool inPool, VkDescriptorSet inSet) -> VkResult;
 
 	// https://docs.vulkan.org/refpages/latest/refpages/source/vkUpdateDescriptorSets.html
@@ -420,41 +420,41 @@ public:
 		const std::vector<VkCopyDescriptorSet>& inCopyUpdates);
 
 	// https://docs.vulkan.org/refpages/latest/refpages/source/vkCreatePipelineCache.html
-	VkPipelineCache CreatePipelineCache(
+	auto CreatePipelineCache(
 		const VkPipelineCacheCreateInfo& inCreateInfo,
-		const VkAllocationCallbacks* pCallbacks = nullptr);
-	VkPipelineCache CreatePipelineCache(
+		const VkAllocationCallbacks* pCallbacks = nullptr) -> VkPipelineCache;
+	auto CreatePipelineCache(
 		const VkPipelineCacheCreateInfo& inCreateInfo,
 		VkResult& outResult,
-		const VkAllocationCallbacks* pCallbacks = nullptr);
+		const VkAllocationCallbacks* pCallbacks = nullptr) -> VkPipelineCache;
 
 	void DestroyPipelineCache(VkPipelineCache inPipelineCache, const VkAllocationCallbacks* pCallback = nullptr);
 
-	VkResult GetPipelineCacheData(VkPipelineCache inPipelineCache, std::vector<char>& outCacheData);
+	auto GetPipelineCacheData(VkPipelineCache inPipelineCache, std::vector<char>& outCacheData) -> VkResult;
 
 	// Synchronous. Callers serialize access to the supplied VkPipelineCache and,
 	// with null allocation callbacks, the Device graphics pipeline cache, including
 	// DestroyPipeline lookups and teardown. The latter cache owns the returned handle.
-	VkPipeline CreateGraphicsPipeline(
+	auto CreateGraphicsPipeline(
 		const VkGraphicsPipelineCreateInfo& inCreateInfo,
 		VkPipelineCache inCache = VK_NULL_HANDLE,
-		const VkAllocationCallbacks* pAllocator = nullptr);
+		const VkAllocationCallbacks* pAllocator = nullptr) -> VkPipeline;
 
 	// Callers serialize access to the supplied VkPipelineCache and, with null
 	// callbacks, the Device compute pipeline cache. That cache owns the result.
-	VkPipeline CreateComputePipeline(
+	auto CreateComputePipeline(
 		const VkComputePipelineCreateInfo& inCreateInfo,
 		VkPipelineCache inCache = VK_NULL_HANDLE,
-		const VkAllocationCallbacks* pAllocator = nullptr);
+		const VkAllocationCallbacks* pAllocator = nullptr) -> VkPipeline;
 
 	// Callers serialize access to the supplied VkPipelineCache and, with null
 	// callbacks, the Device ray tracing pipeline cache. That cache owns the result.
 	// Use a null deferred operation for synchronous creation.
-	VkPipeline CreateRayTracingPipeline(
+	auto CreateRayTracingPipeline(
 		const VkRayTracingPipelineCreateInfoKHR& inCreateInfo,
 		VkPipelineCache inCache = VK_NULL_HANDLE,
 		VkDeferredOperationKHR inDeferredOperation = VK_NULL_HANDLE,
-		const VkAllocationCallbacks* pAllocator = nullptr);
+		const VkAllocationCallbacks* pAllocator = nullptr) -> VkPipeline;
 
 	// With null callbacks, synchronize probes of the graphics, compute and ray
 	// tracing caches (in order until a match) with other accesses and teardown.
@@ -462,20 +462,20 @@ public:
 		VkPipeline inPipeline,
 		const VkAllocationCallbacks* pAllocator = nullptr);
 
-	VkResult GetRayTracingShaderGroupHandles(
+	auto GetRayTracingShaderGroupHandles(
 		VkPipeline inPipeline,
 		uint32_t inFirstGroup,
 		uint32_t inGroupCount,
 		size_t inDataSize,
-		void* outDataPtr);
+		void* outDataPtr) -> VkResult;
 
 	// VK_SUCCESS: fence signaled, VK_NOT_READY: fence unsignaled
-	VkResult GetFenceStatus(VkFence inFence);
+	auto GetFenceStatus(VkFence inFence) -> VkResult;
 
-	VkResult WaitForFences(
+	auto WaitForFences(
 		const std::vector<VkFence>& inFencesToWait, 
 		bool inWaitAll = true, 
-		uint64_t inTimeout = UINT64_MAX);
+		uint64_t inTimeout = UINT64_MAX) -> VkResult;
 
 	auto CreateCommandPool(
 		const VkCommandPoolCreateInfo& inCreateInfo,
@@ -487,28 +487,28 @@ public:
 		VkCommandPool inCommandPoolToDestroy,
 		const VkAllocationCallbacks* pAllocator = nullptr);
 
-	VkBuffer CreateBuffer(
+	auto CreateBuffer(
 		const VkBufferCreateInfo& inCreateInfo,
-		const VkAllocationCallbacks* pAllocator = nullptr);
+		const VkAllocationCallbacks* pAllocator = nullptr) -> VkBuffer;
 
-	VkDeviceAddress GetBufferDeviceAddress(
-		const VkBufferDeviceAddressInfo& inAddrInfo);
+	auto GetBufferDeviceAddress(
+		const VkBufferDeviceAddressInfo& inAddrInfo) -> VkDeviceAddress;
 
 	void DestroyBuffer(
 		VkBuffer inBufferToDestroy,
 		const VkAllocationCallbacks* pAllocator = nullptr);
 
-	VkBufferView CreateBufferView(
+	auto CreateBufferView(
 		const VkBufferViewCreateInfo& inCreateInfo,
-		const VkAllocationCallbacks* pAllocator = nullptr);
+		const VkAllocationCallbacks* pAllocator = nullptr) -> VkBufferView;
 
 	void DestroyBufferView(
 		VkBufferView inBufferView, 
 		const VkAllocationCallbacks* pAllocator = nullptr);
 
-	VkImage CreateImage(
+	auto CreateImage(
 		const VkImageCreateInfo& inCreateInfo,
-		const VkAllocationCallbacks* pAllocator = nullptr);
+		const VkAllocationCallbacks* pAllocator = nullptr) -> VkImage;
 
 	void DestroyImage(
 		VkImage image,
@@ -528,17 +528,17 @@ public:
 		const std::vector<uint32_t>& inMaxPrimitiveCounts,
 		VkAccelerationStructureBuildSizesInfoKHR& outSizeInfo);
 
-	VkAccelerationStructureKHR CreateAccelerationStructure(
+	auto CreateAccelerationStructure(
 		const VkAccelerationStructureCreateInfoKHR& inCreateInfo,
-		const VkAllocationCallbacks* pAllocator = nullptr);
+		const VkAllocationCallbacks* pAllocator = nullptr) -> VkAccelerationStructureKHR;
 
-	VkDeviceAddress GetAccelerationStructureDeviceAddress(const VkAccelerationStructureDeviceAddressInfoKHR& inInfo);
+	auto GetAccelerationStructureDeviceAddress(const VkAccelerationStructureDeviceAddressInfoKHR& inInfo) -> VkDeviceAddress;
 
 	//---------------------------------------------
 #pragma endregion
 
 public:
-	static MyDevice& GetInstance();
+	static auto GetInstance() -> MyDevice&;
 	
 	static void OnFramebufferResized(GLFWwindow* _pWindow, int width, int height);
 	

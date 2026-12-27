@@ -15,11 +15,11 @@ struct ClusterAccelerationStructureTestProbe
 {
     static auto ExchangeEnabled(bool inEnabled) -> bool
     {
-        return std::exchange(MyDevice::GetInstance().m_clusterAccelerationStructureEnabled, inEnabled);
+        return std::exchange(MyDevice::GetInstance().m_core.clusterAccelerationStructureEnabled, inEnabled);
     }
     static auto ExchangeRevision(uint32_t inRevision) -> uint32_t
     {
-        return std::exchange(MyDevice::GetInstance().m_clusterAccelerationStructureRevision, inRevision);
+        return std::exchange(MyDevice::GetInstance().m_core.clusterAccelerationStructureRevision, inRevision);
     }
 };
 
@@ -90,7 +90,7 @@ namespace
         VkAccelerationStructureBuildSizesInfoKHR* out)
     {
         ++sizeQueries;
-        CHECK_TRUE(device == MyDevice::GetInstance().vkDevice &&
+        CHECK_TRUE(device == MyDevice::GetInstance().GetVkDevice() &&
             in->sType == VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV &&
             in->flags == 0 && in->pNext == nullptr);
         CHECK_TRUE(out->sType == VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR && !out->pNext);

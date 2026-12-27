@@ -16,7 +16,7 @@ void DescriptorPoolPages::Create(VkDescriptorPoolCreateFlags inFlags)
 	if (m_device != VK_NULL_HANDLE) throw std::logic_error("Descriptor pool pages already created");
 	if (inFlags != 0 && inFlags != VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)
 		throw std::invalid_argument("Unsupported descriptor pool flags");
-	const auto device = MyDevice::GetInstance().vkDevice;
+	const auto device = MyDevice::GetInstance().GetVkDevice();
 	if (device == VK_NULL_HANDLE) throw std::logic_error("Descriptor pools require a device");
 	m_device = device;
 	m_flags = inFlags;
@@ -27,7 +27,7 @@ void DescriptorPoolPages::_Validate() const
 {
 	if (m_device == VK_NULL_HANDLE || m_failed)
 		throw std::logic_error("Descriptor pool pages are not usable");
-	if (MyDevice::GetInstance().vkDevice != m_device)
+	if (MyDevice::GetInstance().GetVkDevice() != m_device)
 		throw std::logic_error("Descriptor pool device changed");
 }
 

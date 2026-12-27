@@ -1,5 +1,6 @@
 #include "common.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/command/command_buffer.h"
 #include "my_vulkan/render_context/device_context.h"
 #include "my_vulkan/render_context/private/frame_slot.h"
@@ -91,7 +92,7 @@ struct ResourceSubmissionTestProbe
             auto& instance = MyDevice::GetInstance();
             cache = std::move(instance.m_uptrRenderTargetCache);
             instance.m_uptrRenderTargetCache = std::make_unique<VulkanDetail::RenderTargetCache>();
-            instance.m_uptrRenderTargetCache->Create(instance.vkDevice);
+            instance.m_uptrRenderTargetCache->Create(instance.GetVkDevice());
             renderPassPreparationCalls = 0;
             vkCreateRenderPass = _StopRenderPassPreparation;
         }
@@ -227,12 +228,12 @@ struct ResourceSubmissionTestProbe
         explicit HookScope(int& inDestroyed)
         {
             auto& instance = MyDevice::GetInstance();
-            device = instance.vkDevice;
-            queues = {instance.m_vkGraphicsQueue, instance.m_vkComputeQueue, instance.m_vkTransferQueue};
-            instance.vkDevice = reinterpret_cast<VkDevice>(uintptr_t(1));
-            instance.m_vkGraphicsQueue = reinterpret_cast<VkQueue>(uintptr_t(11));
-            instance.m_vkComputeQueue = reinterpret_cast<VkQueue>(uintptr_t(12));
-            instance.m_vkTransferQueue = reinterpret_cast<VkQueue>(uintptr_t(13));
+            device = instance.GetVkDevice();
+            queues = {instance.m_core.graphicsQueue, instance.m_core.computeQueue, instance.m_core.transferQueue};
+            DeviceCoreTestProbe::Device(instance) = reinterpret_cast<VkDevice>(uintptr_t(1));
+            instance.m_core.graphicsQueue = reinterpret_cast<VkQueue>(uintptr_t(11));
+            instance.m_core.computeQueue = reinterpret_cast<VkQueue>(uintptr_t(12));
+            instance.m_core.transferQueue = reinterpret_cast<VkQueue>(uintptr_t(13));
             state.destroyed = &inDestroyed;
             activeHooks = &state;
             vkCreateFence = _CreateFence;
@@ -253,10 +254,10 @@ struct ResourceSubmissionTestProbe
         ~HookScope()
         {
             auto& instance = MyDevice::GetInstance();
-            instance.vkDevice = device;
-            instance.m_vkGraphicsQueue = queues[0];
-            instance.m_vkComputeQueue = queues[1];
-            instance.m_vkTransferQueue = queues[2];
+            DeviceCoreTestProbe::Device(instance) = device;
+            instance.m_core.graphicsQueue = queues[0];
+            instance.m_core.computeQueue = queues[1];
+            instance.m_core.transferQueue = queues[2];
             vkCreateFence = createFence;
             vkResetFences = resetFences;
             vkDestroyFence = destroyFence;
@@ -292,7 +293,7 @@ struct ResourceSubmissionTestProbe
         CHECK_TRUE(activeHooks && activeHooks->destroyed == &inDestroyed,
             "Explicit KeepAlive fixture requires active native lifetime hooks!");
         auto storage = std::make_unique<VulkanDetail::ImageStorage>();
-        storage->device = MyDevice::GetInstance().vkDevice;
+        storage->device = MyDevice::GetInstance().GetVkDevice();
         storage->image = reinterpret_cast<VkImage>(uintptr_t(101));
         storage->ownsNative = true;
         image.m_resource = MakeIntrusive<VulkanDetail::ImageResource>(std::move(storage));

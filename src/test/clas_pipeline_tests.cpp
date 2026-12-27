@@ -1,6 +1,7 @@
 #include "my_vulkan/allocator/private/pipeline_allocator.h"
 #include "my_vulkan/command/command_buffer.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/pipeline/ray_tracing_shader_program.h"
 #include "utility/shader_compiler.h"
 #include <chrono>
@@ -18,10 +19,10 @@ struct ClasPipelineTestProbe
             try
             {
                 auto& device = MyDevice::GetInstance();
-                device.vkDevice = reinterpret_cast<VkDevice>(uintptr_t{1});
-                device.vkPhysicalDevice = reinterpret_cast<VkPhysicalDevice>(uintptr_t{1});
-                device.queueFamilyIndices.graphicsAndComputeFamily = 0;
-                auto& properties = device.m_cachedRayTracingProperties;
+                DeviceCoreTestProbe::Device(device) = reinterpret_cast<VkDevice>(uintptr_t{1});
+                DeviceCoreTestProbe::PhysicalDevice(device) = reinterpret_cast<VkPhysicalDevice>(uintptr_t{1});
+                DeviceCoreTestProbe::Families(device).graphicsAndComputeFamily = 0;
+                auto& properties = device.m_core.rayTracingProperties;
                 properties.maxRayRecursionDepth = 1;
                 properties.shaderGroupHandleSize = 8;
                 properties.shaderGroupHandleAlignment = 8;
@@ -47,7 +48,7 @@ struct ClasPipelineTestProbe
 
     static void EnableClusterMode()
     {
-        MyDevice::GetInstance().m_clusterAccelerationStructureEnabled = true;
+        MyDevice::GetInstance().m_core.clusterAccelerationStructureEnabled = true;
     }
 
     static auto AllowsClusterMode(const RayTracingShaderProgram& program) -> bool

@@ -4,6 +4,7 @@
 #include "my_vulkan/resource/sampler.h"
 #include "my_vulkan/command/command_buffer.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/pipeline/framebuffer_desc.h"
 #include "my_vulkan/pipeline/pipeline_layout.h"
 #include "my_vulkan/pipeline/private/shader_program_reflection.h"
@@ -165,19 +166,19 @@ struct ShaderBindingTestProbe
 	static void StartDevice()
 	{
 		auto& device = MyDevice::GetInstance();
-		Require(device.vkDevice == VK_NULL_HANDLE, "CPU tests require an uninitialized device");
-		device.vkDevice = Handle<VkDevice>(1);
-		device.m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize = 256;
-		auto& ray = device.m_cachedRayTracingProperties;
+		Require(device.GetVkDevice() == VK_NULL_HANDLE, "CPU tests require an uninitialized device");
+		DeviceCoreTestProbe::Device(device) = Handle<VkDevice>(1);
+		device.m_core.device.physical_device.properties.limits.maxPushConstantsSize = 256;
+		auto& ray = device.m_core.rayTracingProperties;
 		ray.shaderGroupHandleSize = mock->handleSize;
 		ray.shaderGroupHandleAlignment = 32;
 		ray.shaderGroupBaseAlignment = 64;
 		ray.maxShaderGroupStride = 4096;
 		ray.maxRayRecursionDepth = 4;
-		device.m_vkGraphicsQueue = device.m_vkComputeQueue = device.m_vkTransferQueue = Handle<VkQueue>(3);
-		device.queueFamilyIndices.graphicsFamily = 0;
-		device.queueFamilyIndices.graphicsAndComputeFamily = 0;
-		device.queueFamilyIndices.transferFamily = 0;
+		device.m_core.graphicsQueue = device.m_core.computeQueue = device.m_core.transferQueue = Handle<VkQueue>(3);
+		DeviceCoreTestProbe::Families(device).graphicsFamily = 0;
+		DeviceCoreTestProbe::Families(device).graphicsAndComputeFamily = 0;
+		DeviceCoreTestProbe::Families(device).transferFamily = 0;
 		device._CreateDescriptorSetLayoutAllocator();
 		device._CreateRenderTargetCache();
 		device._CreateShaderModuleAllocator();
@@ -188,17 +189,17 @@ struct ShaderBindingTestProbe
 	    VkInstance instance, VkPhysicalDevice physical, VkDevice deviceHandle, VkQueue queue, uint32_t family, bool rayTracing)
 	{
 		auto& device = MyDevice::GetInstance();
-		device.vkInstance = instance;
-		device.vkPhysicalDevice = physical;
+		DeviceCoreTestProbe::Instance(device) = instance;
+		DeviceCoreTestProbe::PhysicalDevice(device) = physical;
 		VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
 		if (rayTracing)
-			properties.pNext = &device.m_cachedRayTracingProperties;
+			properties.pNext = &device.m_core.rayTracingProperties;
 		vkGetPhysicalDeviceProperties2(physical, &properties);
-		device.m_cachedPhysicalDeviceProperties = properties.properties;
-		device.vkDevice = deviceHandle;
-		device.m_vkGraphicsQueue = device.m_vkComputeQueue = device.m_vkTransferQueue = queue;
-		device.queueFamilyIndices.graphicsFamily = device.queueFamilyIndices.graphicsAndComputeFamily =
-		    device.queueFamilyIndices.transferFamily = family;
+		device.m_core.device.physical_device.properties = properties.properties;
+		DeviceCoreTestProbe::Device(device) = deviceHandle;
+		device.m_core.graphicsQueue = device.m_core.computeQueue = device.m_core.transferQueue = queue;
+		DeviceCoreTestProbe::Families(device).graphicsFamily = DeviceCoreTestProbe::Families(device).graphicsAndComputeFamily =
+		    DeviceCoreTestProbe::Families(device).transferFamily = family;
 		device._CreateDescriptorSetLayoutAllocator();
 		device._CreateRenderTargetCache();
 		device._CreateShaderModuleAllocator();
@@ -212,8 +213,8 @@ struct ShaderBindingTestProbe
 		device._DestroyInlineExecution();
 		device._DestroyMemoryAllocator();
 		StopDevice();
-		device.vkInstance = VK_NULL_HANDLE;
-		device.vkPhysicalDevice = VK_NULL_HANDLE;
+		DeviceCoreTestProbe::Instance(device) = VK_NULL_HANDLE;
+		DeviceCoreTestProbe::PhysicalDevice(device) = VK_NULL_HANDLE;
 	}
 	static void StopDevice()
 	{
@@ -223,11 +224,11 @@ struct ShaderBindingTestProbe
 		device._DestroyRenderTargetCache();
 		device._DestroyShaderModuleAllocator();
 		device._DestroyDescriptorSetLayoutAllocator();
-		device.vkDevice = VK_NULL_HANDLE;
-		device.m_vkGraphicsQueue = device.m_vkComputeQueue = device.m_vkTransferQueue = VK_NULL_HANDLE;
-		device.queueFamilyIndices = {};
-		device.m_cachedPhysicalDeviceProperties = {};
-		device.m_cachedRayTracingProperties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+		DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
+		device.m_core.graphicsQueue = device.m_core.computeQueue = device.m_core.transferQueue = VK_NULL_HANDLE;
+		DeviceCoreTestProbe::Families(device) = {};
+		device.m_core.device.physical_device.properties = {};
+		device.m_core.rayTracingProperties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
 	}
 	static void CreateModule(ShaderModule& module, std::string_view file)
 	{

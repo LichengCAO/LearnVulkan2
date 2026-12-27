@@ -1,13 +1,10 @@
 #include "device.h"
-#include <iostream>
 #include <cstdint>
-#include <unordered_set>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <thread>
 #include <limits>
-#include <string_view>
 #include <utility>
 #include <type_traits>
 #include "image.h"
@@ -24,7 +21,6 @@
 #include "allocator/private/pipeline_allocator.h"
 #include "allocator/private/sampler_allocator.h"
 #include "allocator/private/shader_module_allocator.h"
-#include <iomanip>
 #define VOLK_IMPLEMENTATION
 #include <volk.h>
 
@@ -53,236 +49,6 @@ MyDevice::~MyDevice()
 	if (m_initialized) Destroy();
 }
 
-std::vector<const char*> MyDevice::_GetInstanceRequiredExtensions() const
-{
-	uint32_t glfwExtensionsCount = 0;
-	const char** glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionsCount);
-	std::vector<const char*> requiredExtensions;
-
-	for (uint32_t i = 0; i < glfwExtensionsCount; ++i) {
-		requiredExtensions.emplace_back(glfwExtensions[i]);
-	}
-	requiredExtensions.emplace_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-	requiredExtensions.emplace_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
-	/*if (enableValidationLayer)*/ requiredExtensions.emplace_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-	return requiredExtensions;
-}
-
-MyDevice::QueueFamilyIndices MyDevice::_GetQueueFamilyIndices(VkPhysicalDevice physicalDevice) const
-{
-	QueueFamilyIndices indices;
-	uint32_t queueFamilyCount = 0;
-	vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, nullptr);
-	std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
-	vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, queueFamilies.data());
-	int i = 0;
-	for (const auto& queueFamily : queueFamilies) {
-		if (queueFamily.queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-			indices.graphicsFamily = i;
-		}
-		if ((queueFamily.queueFlags & VK_QUEUE_GRAPHICS_BIT) && (queueFamily.queueFlags & VK_QUEUE_COMPUTE_BIT)) {
-			indices.graphicsAndComputeFamily = i;
-		}
-		VkBool32 supportPresent = false;
-		vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, vkSurface, &supportPresent);
-		if (supportPresent) {
-			indices.presentFamily = i;
-		}
-		if (!(queueFamily.queueFlags & VK_QUEUE_GRAPHICS_BIT) && (queueFamily.queueFlags & VK_QUEUE_TRANSFER_BIT))
-		{
-			// The good news is that any queue family with VK_QUEUE_GRAPHICS_BIT or VK_QUEUE_COMPUTE_BIT capabilities already implicitly support VK_QUEUE_TRANSFER_BIT operations.
-			indices.transferFamily = i;
-		}
-		if (indices.isComplete())break;
-		++i;
-	}
-	return indices;
-}
-
-void MyDevice::_InitVolk()
-{
-	VK_CHECK(volkInitialize(), "Failed to initialize volk!");
-}
-
-void MyDevice::_CreateInstance()
-{
-	vkb::InstanceBuilder instanceBuilder;
-	instanceBuilder.enable_extensions(_GetInstanceRequiredExtensions());
-	instanceBuilder.request_validation_layers(true);
-	instanceBuilder.set_app_name("Hello Triangle");
-	instanceBuilder.set_app_version(VK_MAKE_VERSION(1, 0, 0));
-	instanceBuilder.set_engine_name("No Engine");
-	instanceBuilder.set_engine_version(VK_MAKE_VERSION(1, 0, 0));
-	//instanceBuilder.desire_api_version(VK_API_VERSION_1_2);
-	instanceBuilder.require_api_version(VK_API_VERSION_1_3);
-	instanceBuilder.set_debug_callback(
-		[](
-			VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
-			VkDebugUtilsMessageTypeFlagsEXT messageType,
-			const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData,
-			void* pUserData) -> VkBool32
-		{
-			if (messageSeverity > VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)
-			{
-				std::cout << "message based on severity" << std::endl;
-				std::cerr << "validation layer: " << pCallbackData->pMessage << std::endl;
-			}
-			return VK_FALSE;
-		}
-	);
-
-	auto instanceBuildResult = instanceBuilder.build();
-	if (!instanceBuildResult)
-	{
-		throw std::runtime_error("Failed to create instance!");
-	}
-	
-	m_instance = instanceBuildResult.value();
-	vkInstance = m_instance.instance;
-	volkLoadInstance(vkInstance);
-}
-
-void MyDevice::_CreateSurface()
-{
-	VkSurfaceKHR surface = VK_NULL_HANDLE;
-	VK_CHECK(glfwCreateWindowSurface(vkInstance, GetWindow(), nullptr, &surface), "Failed to create window surface!");
-	vkSurface = surface;
-}
-
-void MyDevice::_SelectPhysicalDevice()
-{
-	vkb::PhysicalDeviceSelector physicalDeviceSelector(m_instance);
-
-	physicalDeviceSelector.set_surface(vkSurface);
-	_AddBaseExtensionsAndFeatures(physicalDeviceSelector);
-	_AddMeshShaderExtensionsAndFeatures(physicalDeviceSelector);
-	_AddRayTracingExtensionsAndFeatures(physicalDeviceSelector);
-	_AddRayQueryExtensionsAndFeatures(physicalDeviceSelector);
-	_AddBindlessExtensionsAndFeatures(physicalDeviceSelector);
-
-	// select device based on setting
-	{
-		auto physicalDeviceSelectorReturn = physicalDeviceSelector.select();
-		if (!physicalDeviceSelectorReturn)
-		{
-			std::cout << physicalDeviceSelectorReturn.error().message() << std::endl;
-			throw std::runtime_error("Failed to find a suitable GPU!");
-		}
-		m_physicalDevice = physicalDeviceSelectorReturn.value();
-		vkPhysicalDevice = m_physicalDevice.physical_device;
-	}
-	m_cachedRayTracingProperties = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR };
-	VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-	properties.pNext = &m_cachedRayTracingProperties;
-	vkGetPhysicalDeviceProperties2(vkPhysicalDevice, &properties);
-	m_cachedPhysicalDeviceProperties = properties.properties;
-}
-
-auto MyDevice::_EnableClusterAccelerationStructureIfSupported() -> uint32_t
-{
-	constexpr uint32_t minimumExtensionRevision = 2;
-	const char* extensionName = VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME;
-	if (!m_physicalDevice.is_extension_present(extensionName))
-		return 0;
-
-	std::vector<VkExtensionProperties> extensions;
-	VkResult result;
-	do
-	{
-		uint32_t count = 0;
-		if (vkEnumerateDeviceExtensionProperties(vkPhysicalDevice, nullptr, &count, nullptr) != VK_SUCCESS || count == 0)
-			return 0;
-		extensions.resize(count);
-		result = vkEnumerateDeviceExtensionProperties(vkPhysicalDevice, nullptr, &count, extensions.data());
-		if (result == VK_SUCCESS)
-			extensions.resize(count);
-	} while (result == VK_INCOMPLETE);
-
-	if (result != VK_SUCCESS)
-		return 0;
-	const auto extension = std::find_if(extensions.begin(), extensions.end(), [&](const VkExtensionProperties& candidate) -> bool
-		{
-			return std::string_view(candidate.extensionName) == extensionName;
-		});
-	if (extension == extensions.end() || extension->specVersion < minimumExtensionRevision)
-		return 0;
-
-	VkPhysicalDeviceClusterAccelerationStructureFeaturesNV features{
-		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV};
-	features.clusterAccelerationStructure = VK_TRUE;
-	if (!m_physicalDevice.enable_extension_features_if_present(features) ||
-		!m_physicalDevice.enable_extension_if_present(extensionName))
-		return 0;
-	return extension->specVersion;
-}
-
-auto MyDevice::_EnablePartitionedAccelerationStructureIfSupported() -> bool
-{
-	const char* extension = VK_NV_PARTITIONED_ACCELERATION_STRUCTURE_EXTENSION_NAME;
-	if (!m_physicalDevice.is_extension_present(extension)) return false;
-	VkPhysicalDevicePartitionedAccelerationStructureFeaturesNV features{
-		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_FEATURES_NV};
-	features.partitionedAccelerationStructure = VK_TRUE;
-	return m_physicalDevice.enable_extension_features_if_present(features) &&
-		m_physicalDevice.enable_extension_if_present(extension);
-}
-
-void MyDevice::_CreateLogicalDevice()
-{
-	const auto clusterAccelerationStructureRevision = _EnableClusterAccelerationStructureIfSupported();
-	const bool enablePartitionedAccelerationStructure = _EnablePartitionedAccelerationStructureIfSupported();
-	vkb::DeviceBuilder deviceBuilder{ m_physicalDevice };
-
-	std::vector<vkb::CustomQueueDescription> queueDescription;
-	float priority = 1.0f;
-	queueFamilyIndices = _GetQueueFamilyIndices(vkPhysicalDevice);
-	if (!queueFamilyIndices.isComplete())
-	{
-		throw std::runtime_error("Failed to find all queue families");
-	}
-	std::unordered_set<uint32_t> uniqueQueueFamilies{ 
-		queueFamilyIndices.graphicsFamily.value(), 
-		queueFamilyIndices.presentFamily.value(), 
-		queueFamilyIndices.graphicsAndComputeFamily.value(), 
-		queueFamilyIndices.transferFamily.value() 
-	};
-	for (auto queueFamily : uniqueQueueFamilies) 
-	{
-		queueDescription.emplace_back(vkb::CustomQueueDescription{ queueFamily, {priority} });
-	}
-	deviceBuilder.custom_queue_setup(queueDescription);
-	
-	auto deviceBuilderReturn = deviceBuilder.build();
-	if (!deviceBuilderReturn)
-	{
-		std::cout << deviceBuilderReturn.error().message() << std::endl;
-		throw std::runtime_error("Failed to create logic device!");
-	}
-	
-	m_device = std::move(deviceBuilderReturn).value();
-	vkDevice = m_device.device;
-	m_dispatchTable = m_device.make_table();
-	volkLoadDevice(vkDevice);
-
-	// store vkQueues
-	{
-		uint32_t queueFamilyIndex = queueFamilyIndices.presentFamily.value();
-		vkGetDeviceQueue(vkDevice, queueFamilyIndex, 0, &m_vkPresentQueue);
-
-		queueFamilyIndex = GetQueueFamilyIndexOfType(QueueFamilyType::GRAPHICS);
-		vkGetDeviceQueue(vkDevice, queueFamilyIndex, 0, &m_vkGraphicsQueue);
-
-		queueFamilyIndex = GetQueueFamilyIndexOfType(QueueFamilyType::COMPUTE);
-		vkGetDeviceQueue(vkDevice, queueFamilyIndex, 0, &m_vkComputeQueue);
-
-		queueFamilyIndex = GetQueueFamilyIndexOfType(QueueFamilyType::TRANSFER);
-		vkGetDeviceQueue(vkDevice, queueFamilyIndex, 0, &m_vkTransferQueue);
-	}
-	m_clusterAccelerationStructureEnabled = clusterAccelerationStructureRevision != 0;
-	m_clusterAccelerationStructureRevision = clusterAccelerationStructureRevision;
-	m_partitionedAccelerationStructureEnabled = enablePartitionedAccelerationStructure;
-}
-
 void MyDevice::_CreateSwapchain()
 {
 	m_swapchain.Replace(*this);
@@ -303,7 +69,7 @@ void MyDevice::RecreateSwapchain()
 
 auto MyDevice::GetNextAvailableSwapchainImage(VkSemaphore acquireSemaphore) -> SwapchainImage*
 {
-	return m_swapchain.Acquire(vkDevice, acquireSemaphore);
+	return m_swapchain.Acquire(GetVkDevice(), acquireSemaphore);
 }
 
 void MyDevice::PresentSwapchainImage(const SwapchainImage& image)
@@ -331,132 +97,12 @@ void MyDevice::_DestroyMemoryAllocator()
 	m_uptrMemoryAllocator.reset();
 }
 
-
-// pCreateInfo->pNext chain includes a VkPhysicalDeviceVulkan12Features structure,
-// then it must not include a VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES structure.
-// The Vulkan spec states : 
-// If the pNext chain includes a VkPhysicalDeviceVulkan12Features structure,
-// then it must not include a 
-//	VkPhysicalDevice8BitStorageFeatures,
-//	VkPhysicalDeviceShaderAtomicInt64Features,
-//	VkPhysicalDeviceShaderFloat16Int8Features,
-//	VkPhysicalDeviceDescriptorIndexingFeatures,
-//	VkPhysicalDeviceScalarBlockLayoutFeatures,
-//	VkPhysicalDeviceImagelessFramebufferFeatures,
-//	VkPhysicalDeviceUniformBufferStandardLayoutFeatures,
-//	VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures,
-//	VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures,
-//	VkPhysicalDeviceHostQueryResetFeatures,
-//	VkPhysicalDeviceTimelineSemaphoreFeatures,
-//	VkPhysicalDeviceBufferDeviceAddressFeatures,
-//	or VkPhysicalDeviceVulkanMemoryModelFeatures structure
-void MyDevice::_AddBaseExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const
-{
-	VkPhysicalDeviceFeatures requiredFeatures{};
-	VkPhysicalDeviceDescriptorIndexingFeaturesEXT physicalDeviceDescriptorIndexingFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT };
-	VkPhysicalDeviceSynchronization2FeaturesKHR sync2Feature{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR };
-	
-	requiredFeatures.geometryShader = VK_TRUE;
-	requiredFeatures.samplerAnisotropy = VK_TRUE;
-	requiredFeatures.sampleRateShading = VK_TRUE;
-	requiredFeatures.fragmentStoresAndAtomics = VK_TRUE;
-	requiredFeatures.shaderInt64 = VK_TRUE;
-	requiredFeatures.shaderFloat64 = VK_TRUE;
-	physicalDeviceDescriptorIndexingFeatures.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-	physicalDeviceDescriptorIndexingFeatures.runtimeDescriptorArray = VK_TRUE;
-	physicalDeviceDescriptorIndexingFeatures.descriptorBindingVariableDescriptorCount = VK_TRUE;
-	sync2Feature.synchronization2 = VK_TRUE;
-	
-	_selector.add_required_extensions(
-		{ 
-			VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-			VK_KHR_MAINTENANCE1_EXTENSION_NAME,
-			VK_KHR_MAINTENANCE3_EXTENSION_NAME,
-			VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
-			VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
-		});
-	_selector.set_required_features(requiredFeatures);
-	_selector.add_required_extension_features(sync2Feature);
-	//_selector.add_required_extension_features(physicalDeviceDescriptorIndexingFeatures);
-}
-
-void MyDevice::_AddRayTracingExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const
-{
-	// Ray tracing
-	VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructureFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
-	VkPhysicalDeviceRayTracingPipelineFeaturesKHR rayTracingPipelineFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR };
-	VkPhysicalDeviceHostQueryResetFeatures hostQueryResetFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES };
-	VkPhysicalDeviceVulkan12Features vulkan12Featrues{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-
-	accelerationStructureFeatures.accelerationStructure = VK_TRUE;
-	rayTracingPipelineFeatures.rayTracingPipeline = VK_TRUE;
-	hostQueryResetFeatures.hostQueryReset = VK_TRUE;
-	vulkan12Featrues.bufferDeviceAddress = VK_TRUE;
-	vulkan12Featrues.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-	vulkan12Featrues.runtimeDescriptorArray = VK_TRUE;
-	vulkan12Featrues.descriptorBindingVariableDescriptorCount = VK_TRUE;
-	vulkan12Featrues.hostQueryReset = VK_TRUE;
-
-	_selector.add_required_extensions(
-		{ 
-			VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
-			VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
-			VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-		});
-	_selector.add_required_extension_features(accelerationStructureFeatures);
-	_selector.add_required_extension_features(rayTracingPipelineFeatures);
-	//_selector.add_required_extension_features(hostQueryResetFeatures);
-	_selector.add_required_extension_features(vulkan12Featrues);
-}
-
-void MyDevice::_AddMeshShaderExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const
-{
-	VkPhysicalDeviceMeshShaderFeaturesEXT meshShaderFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT };
-	VkPhysicalDeviceVulkan12Features vulkan12Featrues{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-
-	meshShaderFeatures.taskShader = VK_TRUE;
-	meshShaderFeatures.meshShader = VK_TRUE;
-	vulkan12Featrues.shaderInt8 = VK_TRUE;
-	vulkan12Featrues.storageBuffer8BitAccess = VK_TRUE;
-	vulkan12Featrues.descriptorIndexing = VK_TRUE;
-
-	_selector.add_required_extensions(
-		{
-			VK_EXT_MESH_SHADER_EXTENSION_NAME,
-			VK_KHR_SPIRV_1_4_EXTENSION_NAME,
-			VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME
-		});
-	_selector.add_required_extension_features(meshShaderFeatures);
-	_selector.add_required_extension_features(vulkan12Featrues);
-}
-
-void MyDevice::_AddRayQueryExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const
-{
-	VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
-
-	rayQueryFeatures.rayQuery = VK_TRUE;
-
-	_selector.add_required_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME);
-	_selector.add_required_extension_features(rayQueryFeatures);
-}
-
-void MyDevice::_AddBindlessExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const
-{
-	// Bindless
-	VkPhysicalDeviceVulkan12Features vulkan12Featrues{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-
-	vulkan12Featrues.runtimeDescriptorArray = VK_TRUE;
-	vulkan12Featrues.descriptorBindingPartiallyBound = VK_TRUE;
-
-	_selector.add_required_extension_features(vulkan12Featrues);
-}
-
 auto MyDevice::GetSwapchainExtent() const -> VkExtent2D
 {
 	return m_swapchain.extent;
 }
 
-VkFormat MyDevice::GetDepthFormat() const
+auto MyDevice::GetDepthFormat() const -> VkFormat
 {
 	return FindSupportFormat(
 		{ VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT },
@@ -470,12 +116,12 @@ auto MyDevice::GetSwapchainFormat() const -> VkFormat
 	return m_swapchain.format;
 }
 
-VkFormat MyDevice::FindSupportFormat(const std::vector<VkFormat>& candidates, VkImageTiling tilling, VkFormatFeatureFlags features) const
+auto MyDevice::FindSupportFormat(const std::vector<VkFormat>& candidates, VkImageTiling tilling, VkFormatFeatureFlags features) const -> VkFormat
 {
 	for (auto format : candidates)
 	{
 		VkFormatProperties props;
-		vkGetPhysicalDeviceFormatProperties(vkPhysicalDevice, format, &props);
+		vkGetPhysicalDeviceFormatProperties(GetVkPhysicalDevice(), format, &props);
 		if (tilling == VK_IMAGE_TILING_LINEAR && (props.linearTilingFeatures & features) == features)
 		{
 			return format;
@@ -491,7 +137,7 @@ VkFormat MyDevice::FindSupportFormat(const std::vector<VkFormat>& candidates, Vk
 void MyDevice::_CreateDescriptorSetLayoutAllocator()
 {
 	m_uptrDescriptorSetLayoutAllocator = std::make_unique<DescriptorSetLayoutAllocator>();
-	m_uptrDescriptorSetLayoutAllocator->Create(vkDevice);
+	m_uptrDescriptorSetLayoutAllocator->Create(GetVkDevice());
 }
 
 void MyDevice::_DestroyDescriptorSetLayoutAllocator()
@@ -507,7 +153,7 @@ void MyDevice::_CreateRenderTargetCache()
 {
 	std::lock_guard lock(m_renderTargetCacheMutex);
 	m_uptrRenderTargetCache = std::make_unique<VulkanDetail::RenderTargetCache>();
-	m_uptrRenderTargetCache->Create(vkDevice);
+	m_uptrRenderTargetCache->Create(GetVkDevice());
 }
 
 void MyDevice::_DestroyRenderTargetCache()
@@ -523,7 +169,7 @@ void MyDevice::_DestroyRenderTargetCache()
 void MyDevice::_CreatePipelineLayoutAllocator()
 {
 	m_uptrPipelineLayoutAllocator = std::make_unique<PipelineLayoutAllocator>();
-	m_uptrPipelineLayoutAllocator->Create(vkDevice);
+	m_uptrPipelineLayoutAllocator->Create(GetVkDevice());
 }
 
 void MyDevice::_DestroyPipelineLayoutAllocator()
@@ -538,7 +184,7 @@ void MyDevice::_DestroyPipelineLayoutAllocator()
 void MyDevice::_CreateShaderModuleAllocator()
 {
     m_uptrShaderModuleAllocator = std::make_unique<VulkanDetail::ShaderModuleAllocator>();
-    m_uptrShaderModuleAllocator->Create(vkDevice);
+    m_uptrShaderModuleAllocator->Create(GetVkDevice());
 }
 void MyDevice::_DestroyShaderModuleAllocator()
 {
@@ -549,7 +195,7 @@ void MyDevice::_GetOrCreateShaderModule(ShaderModule& target, const ShaderModule
     CHECK_TRUE(info.IsFinalized(), "ShaderModuleCreateInfo must be finalized before creation!");
     CHECK_TRUE(target.m_vkShaderModule == VK_NULL_HANDLE && target.m_reflector == nullptr,
         "Shader module is already created!");
-    CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Shader module creation requires a live device!");
+    CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE, "Shader module creation requires a live device!");
     CHECK_TRUE(m_uptrShaderModuleAllocator != nullptr && m_uptrShaderModuleAllocator->IsCreated(),
         "Shader module allocator is not created!");
     CHECK_TRUE(vkCreateShaderModule != nullptr && vkDestroyShaderModule != nullptr,
@@ -563,13 +209,13 @@ void MyDevice::_GetOrCreateShaderModule(ShaderModule& target, const ShaderModule
 void MyDevice::_CreatePipelineAllocators()
 {
 	m_uptrGraphicsPipelineAllocator = std::make_unique<GraphicsPipelineAllocator>();
-	m_uptrGraphicsPipelineAllocator->Create(vkDevice);
+	m_uptrGraphicsPipelineAllocator->Create(GetVkDevice());
 
 	m_uptrComputePipelineAllocator = std::make_unique<ComputePipelineAllocator>();
-	m_uptrComputePipelineAllocator->Create(vkDevice);
+	m_uptrComputePipelineAllocator->Create(GetVkDevice());
 
 	m_uptrRayTracingPipelineAllocator = std::make_unique<RayTracingPipelineAllocator>();
-	m_uptrRayTracingPipelineAllocator->Create(vkDevice);
+	m_uptrRayTracingPipelineAllocator->Create(GetVkDevice());
 }
 
 void MyDevice::_DestroyPipelineAllocators()
@@ -612,14 +258,11 @@ void MyDevice::Create()
 {
 	if (m_initialized) return;
 
-	_InitVolk();
+	CoreOwner::InitializeVolk();
 	m_window.Create();
 	try
 	{
-		_CreateInstance();
-		_CreateSurface();
-		_SelectPhysicalDevice();
-		_CreateLogicalDevice();
+		m_core.Create(GetWindow());
 		_CreateMemoryAllocator();
 		_CreateSamplerAllocator();
 		_CreateRenderTargetCache();
@@ -644,30 +287,19 @@ void MyDevice::Destroy()
 	_DestroyDescriptorSetLayoutAllocator();
 	_DestroySwapchain();
 	_DestroyPipelineAllocators();
-    _DestroyShaderModuleAllocator();
+	_DestroyShaderModuleAllocator();
 	_DestroyPipelineLayoutAllocator();
 	_DestroyRenderTargetCache();
 	_DestroySamplerAllocator();
 	_DestroyMemoryAllocator();
-	vkb::destroy_device(m_device);
-	m_device = {};
-	vkDevice = VK_NULL_HANDLE;
-	vkPhysicalDevice = VK_NULL_HANDLE;
-	m_clusterAccelerationStructureEnabled = false;
-	m_clusterAccelerationStructureRevision = 0;
-	m_partitionedAccelerationStructureEnabled = false;
-	vkb::destroy_surface(m_instance, vkSurface);
-	vkSurface = VK_NULL_HANDLE;
-	vkb::destroy_instance(m_instance);
-	m_instance = {};
-	vkInstance = VK_NULL_HANDLE;
+	m_core.Destroy();
 	m_window.Destroy();
 	m_initialized = false;
 }
 
 auto MyDevice::_GetNativeQueues() const -> std::array<VkQueue, 4>
 {
-	return {m_vkGraphicsQueue, m_vkComputeQueue, m_vkTransferQueue, m_vkPresentQueue};
+	return {m_core.graphicsQueue, m_core.computeQueue, m_core.transferQueue, m_core.presentQueue};
 }
 
 auto MyDevice::_AcquireQueueHostLock(VkQueue inQueue) const -> std::unique_lock<std::mutex>
@@ -681,12 +313,12 @@ auto MyDevice::_AcquireQueueHostLock(VkQueue inQueue) const -> std::unique_lock<
 void MyDevice::_ExecuteInlineAndWait(std::function<void(VkCommandBuffer)> inRecord)
 {
 	std::lock_guard executorLock(m_inlineExecutionMutex);
-	CHECK_TRUE(vkDevice != VK_NULL_HANDLE && inRecord, "Inline execution requires a device and a recording callback!");
+	CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE && inRecord, "Inline execution requires a device and a recording callback!");
 	const VkQueue queue = GetQueueOfType(QueueFamilyType::COMPUTE);
 	if (!m_inlineExecution)
 	{
 		auto execution = std::make_unique<InlineExecution>();
-		execution->device = vkDevice;
+		execution->device = GetVkDevice();
 		VkCommandPoolCreateInfo info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
 		info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
 		info.queueFamilyIndex = GetQueueFamilyIndexOfType(QueueFamilyType::COMPUTE);
@@ -764,10 +396,10 @@ void MyDevice::WaitIdle() const
 		if (*current != VK_NULL_HANDLE && std::find(queues.begin(), current, *current) == current)
 			locks[index] = std::unique_lock(m_queueHostMutexes[index]);
 	}
-	VK_CHECK(vkDeviceWaitIdle(vkDevice), "Failed to wait for device idle!");
+	VK_CHECK(vkDeviceWaitIdle(GetVkDevice()), "Failed to wait for device idle!");
 }
 
-MemoryAllocator* MyDevice::GetMemoryAllocator()
+auto MyDevice::GetMemoryAllocator() -> MemoryAllocator*
 {
 	return m_uptrMemoryAllocator.get();
 }
@@ -791,7 +423,7 @@ auto MyDevice::_GetOrCreateRenderPass(const VulkanDetail::RenderPassSnapshot& in
 {
 	std::lock_guard lock(m_renderTargetCacheMutex);
 	CHECK_TRUE(inSnapshot.description, "Render pass description must be finalized before creation!");
-	CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Render pass creation requires a live device!");
+	CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE, "Render pass creation requires a live device!");
 	CHECK_TRUE(m_uptrRenderTargetCache != nullptr && m_uptrRenderTargetCache->IsCreated(),
 		"Render target cache is not created!");
 	return m_uptrRenderTargetCache->GetOrCreateRenderPass(inSnapshot);
@@ -802,7 +434,7 @@ auto MyDevice::_GetOrCreateFramebuffer(const VulkanDetail::RenderPassSnapshot& i
 {
 	std::lock_guard lock(m_renderTargetCacheMutex);
 	CHECK_TRUE(inSnapshot.description, "Render pass description must be finalized before framebuffer creation!");
-	CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Framebuffer creation requires a live device!");
+	CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE, "Framebuffer creation requires a live device!");
 	CHECK_TRUE(m_uptrRenderTargetCache != nullptr && m_uptrRenderTargetCache->IsCreated(),
 		"Render target cache is not created!");
 	const auto renderPass = m_uptrRenderTargetCache->GetOrCreateRenderPass(inSnapshot);
@@ -813,7 +445,7 @@ void MyDevice::GetOrCreateDescriptorSetLayout(DescriptorSetLayout& outLayout,
 	const DescriptorSetLayoutCreateInfo& inCreateInfo)
 {
 	CHECK_TRUE(outLayout.m_vkDescriptorSetLayout == VK_NULL_HANDLE, "Descriptor set layout is already created!");
-	CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Descriptor set layout creation requires a live device!");
+	CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE, "Descriptor set layout creation requires a live device!");
 	CHECK_TRUE(m_uptrDescriptorSetLayoutAllocator != nullptr, "Descriptor set layout allocator is not created!");
 	auto bindings = inCreateInfo.m_descriptorBindings;
 	std::vector<VkDescriptorSetLayoutBinding> sorted;
@@ -835,7 +467,7 @@ void MyDevice::GetOrCreatePipelineLayout(PipelineLayout& outLayout,
 {
 	CHECK_TRUE(inCreateInfo.IsFinalized(), "Pipeline layout create info must be finalized!");
 	CHECK_TRUE(outLayout.m_vkPipelineLayout == VK_NULL_HANDLE, "Pipeline layout already created!");
-	CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Pipeline layout creation requires a live device!");
+	CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE, "Pipeline layout creation requires a live device!");
 	CHECK_TRUE(m_uptrPipelineLayoutAllocator != nullptr && m_uptrPipelineLayoutAllocator->IsCreated(),
 		"Pipeline layout allocator is not created!");
 	const auto& data = *inCreateInfo.m_finalized;
@@ -843,8 +475,8 @@ void MyDevice::GetOrCreatePipelineLayout(PipelineLayout& outLayout,
 		m_uptrDescriptorSetLayoutAllocator->IsCreated()), "Descriptor set layout allocator is not created!");
 	for (const auto& range : data.pushConstants)
 	{
-		CHECK_TRUE(range.offset <= m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize &&
-			range.size <= m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize - range.offset,
+		CHECK_TRUE(range.offset <= GetCachedPhysicalDeviceProperties().limits.maxPushConstantsSize &&
+			range.size <= GetCachedPhysicalDeviceProperties().limits.maxPushConstantsSize - range.offset,
 			"Push constant range exceeds device limits!");
 	}
 
@@ -877,7 +509,7 @@ void MyDevice::CreateComputeShaderProgram(ComputeShaderProgram& outProgram,
 	CHECK_TRUE(inCreateInfo.IsFinalized(), "ComputeShaderProgramCreateInfo must be finalized before creation!");
 	CHECK_TRUE(outProgram.m_vkPipeline == VK_NULL_HANDLE && outProgram.m_uptrShaderModule == nullptr &&
 		outProgram.GetLayout().GetVkPipelineLayout() == VK_NULL_HANDLE, "Compute shader program already created!");
-	CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Compute shader program creation requires a live device!");
+	CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE, "Compute shader program creation requires a live device!");
     CHECK_TRUE(m_uptrShaderModuleAllocator != nullptr && m_uptrShaderModuleAllocator->IsCreated(),
         "Shader module allocator is not created!");
 	CHECK_TRUE(m_uptrDescriptorSetLayoutAllocator != nullptr && m_uptrDescriptorSetLayoutAllocator->IsCreated(),
@@ -890,8 +522,8 @@ void MyDevice::CreateComputeShaderProgram(ComputeShaderProgram& outProgram,
 	// the layout snapshot; the normal layout entry checks these limits again.
 	for (const auto& range : inCreateInfo.m_finalized->layout.m_finalized->pushConstants)
 	{
-		CHECK_TRUE(range.offset <= m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize &&
-			range.size <= m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize - range.offset,
+		CHECK_TRUE(range.offset <= GetCachedPhysicalDeviceProperties().limits.maxPushConstantsSize &&
+			range.size <= GetCachedPhysicalDeviceProperties().limits.maxPushConstantsSize - range.offset,
 			"Push constant range exceeds device limits!");
 	}
 
@@ -914,7 +546,7 @@ void MyDevice::CreateGraphicsShaderProgram(GraphicsShaderProgram& outProgram,
 		outProgram.m_cachedGraphicsPipelines.empty() && outProgram.m_defaultRenderPass == nullptr &&
 		outProgram.GetLayout().GetVkPipelineLayout() == VK_NULL_HANDLE,
 		"Graphics shader program already created!");
-	CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Graphics shader program creation requires a live device!");
+	CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE, "Graphics shader program creation requires a live device!");
     CHECK_TRUE(m_uptrShaderModuleAllocator != nullptr && m_uptrShaderModuleAllocator->IsCreated(),
         "Shader module allocator is not created!");
 	CHECK_TRUE(m_uptrDescriptorSetLayoutAllocator != nullptr && m_uptrDescriptorSetLayoutAllocator->IsCreated(),
@@ -932,8 +564,8 @@ void MyDevice::CreateGraphicsShaderProgram(GraphicsShaderProgram& outProgram,
 	}
 	for (const auto& range : data.layout.m_finalized->pushConstants)
 	{
-		CHECK_TRUE(range.offset <= m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize &&
-			range.size <= m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize - range.offset,
+		CHECK_TRUE(range.offset <= GetCachedPhysicalDeviceProperties().limits.maxPushConstantsSize &&
+			range.size <= GetCachedPhysicalDeviceProperties().limits.maxPushConstantsSize - range.offset,
 			"Push constant range exceeds device limits!");
 	}
 
@@ -962,7 +594,7 @@ void MyDevice::CreateRayTracingShaderProgram(RayTracingShaderProgram& outProgram
 		outProgram.m_shaderGroupCount == 0 && outProgram.m_groupSet.m_groups.empty() &&
 		outProgram.GetLayout().GetVkPipelineLayout() == VK_NULL_HANDLE,
 		"Ray tracing program already created!");
-	CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Ray tracing program creation requires a live device!");
+	CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE, "Ray tracing program creation requires a live device!");
     CHECK_TRUE(m_uptrShaderModuleAllocator != nullptr && m_uptrShaderModuleAllocator->IsCreated(),
         "Shader module allocator is not created!");
 	CHECK_TRUE(m_uptrDescriptorSetLayoutAllocator != nullptr && m_uptrDescriptorSetLayoutAllocator->IsCreated(),
@@ -974,10 +606,10 @@ void MyDevice::CreateRayTracingShaderProgram(RayTracingShaderProgram& outProgram
 	CHECK_TRUE(vkCreateRayTracingPipelinesKHR != nullptr && vkGetRayTracingShaderGroupHandlesKHR != nullptr,
 		"Ray tracing pipeline extension is unavailable!");
 	const auto& finalized = *inCreateInfo.m_finalized;
-	CHECK_TRUE(finalized.recursionDepth <= m_cachedRayTracingProperties.maxRayRecursionDepth,
+	CHECK_TRUE(finalized.recursionDepth <= m_core.rayTracingProperties.maxRayRecursionDepth,
 		"Ray tracing recursion depth exceeds device limits!");
-	const uint32_t handleSize = m_cachedRayTracingProperties.shaderGroupHandleSize;
-	const uint32_t handleAlignment = m_cachedRayTracingProperties.shaderGroupHandleAlignment;
+	const uint32_t handleSize = m_core.rayTracingProperties.shaderGroupHandleSize;
+	const uint32_t handleAlignment = m_core.rayTracingProperties.shaderGroupHandleAlignment;
 	CHECK_TRUE(handleSize > 0 && handleAlignment > 0 && (handleAlignment & (handleAlignment - 1)) == 0,
 		"Invalid ray tracing shader group handle properties!");
 	CHECK_TRUE(handleSize <= std::numeric_limits<uint32_t>::max() - (handleAlignment - 1),
@@ -987,8 +619,8 @@ void MyDevice::CreateRayTracingShaderProgram(RayTracingShaderProgram& outProgram
 		"Ray tracing shader group data size overflows!");
 	for (const auto& range : finalized.layout.m_finalized->pushConstants)
 	{
-		CHECK_TRUE(range.offset <= m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize &&
-			range.size <= m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize - range.offset,
+		CHECK_TRUE(range.offset <= GetCachedPhysicalDeviceProperties().limits.maxPushConstantsSize &&
+			range.size <= GetCachedPhysicalDeviceProperties().limits.maxPushConstantsSize - range.offset,
 			"Push constant range exceeds device limits!");
 	}
 
@@ -1008,15 +640,15 @@ void MyDevice::CreateRayTracingShaderProgram(RayTracingShaderProgram& outProgram
 void MyDevice::GetOrCreateSampler(Sampler& outSampler, const SamplerCreateInfo& inCreateInfo)
 {
 	CHECK_TRUE(outSampler.m_vkSampler == VK_NULL_HANDLE, "Sampler already created!");
-	CHECK_TRUE(vkDevice != VK_NULL_HANDLE, "Sampler creation requires a live device!");
+	CHECK_TRUE(GetVkDevice() != VK_NULL_HANDLE, "Sampler creation requires a live device!");
 	CHECK_TRUE(m_uptrSamplerAllocator != nullptr, "Sampler allocator is not created!");
 	outSampler.m_vkSampler = m_uptrSamplerAllocator->AllocateSampler(inCreateInfo);
 }
 
-VkFence MyDevice::CreateVkFence(
+auto MyDevice::CreateVkFence(
 	VkFenceCreateFlags inFlags, 
 	const void* inNextPtr, 
-	const VkAllocationCallbacks* inCallbacks)
+	const VkAllocationCallbacks* inCallbacks) -> VkFence
 {
 	VkFenceCreateInfo fenceInfo{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
 	VkFence result = VK_NULL_HANDLE;
@@ -1024,39 +656,39 @@ VkFence MyDevice::CreateVkFence(
 	fenceInfo.flags = inFlags;
 	fenceInfo.pNext = inNextPtr;
 
-	VK_CHECK(vkCreateFence(vkDevice, &fenceInfo, inCallbacks, &result), "Failed to create the availability fence!");
+	VK_CHECK(vkCreateFence(GetVkDevice(), &fenceInfo, inCallbacks, &result), "Failed to create the availability fence!");
 
 	return result;
 }
 
 void MyDevice::DestroyVkFence(VkFence& _fence)
 {
-	vkDestroyFence(vkDevice, _fence, nullptr);
+	vkDestroyFence(GetVkDevice(), _fence, nullptr);
 	_fence = VK_NULL_HANDLE;
 }
 
-VkSemaphore MyDevice::CreateVkSemaphore(const VkSemaphoreCreateInfo* _pCreateInfo)
+auto MyDevice::CreateVkSemaphore(const VkSemaphoreCreateInfo* _pCreateInfo) -> VkSemaphore
 {
 	VkSemaphore vkSemaphore = VK_NULL_HANDLE;
 	if (_pCreateInfo)
 	{
-		VK_CHECK(vkCreateSemaphore(vkDevice, _pCreateInfo, nullptr, &vkSemaphore), "Failed to create the signal semaphore!");
+		VK_CHECK(vkCreateSemaphore(GetVkDevice(), _pCreateInfo, nullptr, &vkSemaphore), "Failed to create the signal semaphore!");
 	}
 	else
 	{
 		VkSemaphoreCreateInfo semaphoreInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-		VK_CHECK(vkCreateSemaphore(vkDevice, &semaphoreInfo, nullptr, &vkSemaphore), "Failed to create the signal semaphore!");
+		VK_CHECK(vkCreateSemaphore(GetVkDevice(), &semaphoreInfo, nullptr, &vkSemaphore), "Failed to create the signal semaphore!");
 	}
 	return vkSemaphore;
 }
 
 void MyDevice::DestroyVkSemaphore(VkSemaphore& _semaphore)
 {
-	vkDestroySemaphore(vkDevice, _semaphore, nullptr);
+	vkDestroySemaphore(GetVkDevice(), _semaphore, nullptr);
 	_semaphore = VK_NULL_HANDLE;
 }
 
-uint32_t MyDevice::GetQueueFamilyIndexOfType(QueueFamilyType inType) const
+auto MyDevice::GetQueueFamilyIndexOfType(QueueFamilyType inType) const -> uint32_t
 {
 	uint32_t result = ~0;
 
@@ -1064,17 +696,17 @@ uint32_t MyDevice::GetQueueFamilyIndexOfType(QueueFamilyType inType) const
 	{
 	case QueueFamilyType::COMPUTE:
 	{
-		result = queueFamilyIndices.graphicsAndComputeFamily.value_or(~0);
+		result = GetQueueFamilyIndices().graphicsAndComputeFamily.value_or(~0);
 	}
 	break;
 	case QueueFamilyType::GRAPHICS:
 	{
-		result = queueFamilyIndices.graphicsFamily.value_or(~0);
+		result = GetQueueFamilyIndices().graphicsFamily.value_or(~0);
 	}
 	break;
 	case QueueFamilyType::TRANSFER:
 	{
-		result = queueFamilyIndices.transferFamily.value_or(~0);
+		result = GetQueueFamilyIndices().transferFamily.value_or(~0);
 	}
 	break;
 	}
@@ -1083,20 +715,20 @@ uint32_t MyDevice::GetQueueFamilyIndexOfType(QueueFamilyType inType) const
 	return result;
 }
 
-VkQueue MyDevice::GetQueueOfType(QueueFamilyType inType) const
+auto MyDevice::GetQueueOfType(QueueFamilyType inType) const -> VkQueue
 {
 	VkQueue result = VK_NULL_HANDLE;
 
 	switch (inType)
 	{
 	case QueueFamilyType::GRAPHICS:
-		result = m_vkGraphicsQueue;
+		result = m_core.graphicsQueue;
 		break;
 	case QueueFamilyType::COMPUTE:
-		result = m_vkComputeQueue;
+		result = m_core.computeQueue;
 		break;
 	case QueueFamilyType::TRANSFER:
-		result = m_vkTransferQueue;
+		result = m_core.transferQueue;
 		break;
 	default:
 		break;
@@ -1107,53 +739,35 @@ VkQueue MyDevice::GetQueueOfType(QueueFamilyType inType) const
 	return result;
 }
 
-VkQueue MyDevice::GetQueueByQueueFamilyIndex(uint32_t inQueueFamilyIndex) const
+auto MyDevice::GetQueueByQueueFamilyIndex(uint32_t inQueueFamilyIndex) const -> VkQueue
 {
-	VkQueue result = VK_NULL_HANDLE;
-	const std::vector<std::pair<uint32_t, VkQueue>> keyFamilyIndex
-	{
-		{queueFamilyIndices.graphicsFamily.value_or(~0), m_vkGraphicsQueue },
-		{queueFamilyIndices.graphicsAndComputeFamily.value_or(~0), m_vkComputeQueue},
-		{queueFamilyIndices.transferFamily.value_or(~0), m_vkTransferQueue }
-	};
-	if (inQueueFamilyIndex != ~0)
-	{
-		for (const auto& p : keyFamilyIndex)
-		{
-			if (p.first == inQueueFamilyIndex)
-			{
-				result = p.second;
-				break;
-			}
-		}
-	}
-
-    return result;
+	if (inQueueFamilyIndex == ~0u) return VK_NULL_HANDLE;
+	const auto& families = GetQueueFamilyIndices();
+	if (families.graphicsFamily == inQueueFamilyIndex) return m_core.graphicsQueue;
+	if (families.graphicsAndComputeFamily == inQueueFamilyIndex) return m_core.computeQueue;
+	if (families.transferFamily == inQueueFamilyIndex) return m_core.transferQueue;
+	return VK_NULL_HANDLE;
 }
-
 
 auto MyDevice::IsPipelineCacheValid(const VkPipelineCacheHeaderVersionOne& inCacheHeader) const -> bool
 {
-	bool result = false;
-
-	result = (m_physicalDevice.properties.deviceID == inCacheHeader.deviceID)
-		&& (m_physicalDevice.properties.vendorID == inCacheHeader.vendorID)
-		&& (memcmp(inCacheHeader.pipelineCacheUUID, m_physicalDevice.properties.pipelineCacheUUID, VK_UUID_SIZE) == 0);
-
-	return result;
+	const auto& properties = GetCachedPhysicalDeviceProperties();
+	return properties.deviceID == inCacheHeader.deviceID &&
+		properties.vendorID == inCacheHeader.vendorID &&
+		memcmp(inCacheHeader.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE) == 0;
 }
 
 void MyDevice::GetPhysicalDeviceRayTracingProperties(VkPhysicalDeviceRayTracingPipelinePropertiesKHR& outProperties) const
 {
-	outProperties = m_cachedRayTracingProperties;
+	outProperties = m_core.rayTracingProperties;
 }
 
 auto MyDevice::GetCachedPhysicalDeviceProperties() const -> const VkPhysicalDeviceProperties&
 {
-	return m_cachedPhysicalDeviceProperties;
+	return m_core.device.physical_device.properties;
 }
 
-VkCommandBuffer MyDevice::AllocateCommandBuffer(VkCommandPool inCommandPool, VkCommandBufferLevel inBufferLevel, const void* inNextPtr)
+auto MyDevice::AllocateCommandBuffer(VkCommandPool inCommandPool, VkCommandBufferLevel inBufferLevel, const void* inNextPtr) -> VkCommandBuffer
 {
 	VkCommandBufferAllocateInfo allocateInfo{};
 	VkCommandBuffer result = VK_NULL_HANDLE;
@@ -1164,32 +778,32 @@ VkCommandBuffer MyDevice::AllocateCommandBuffer(VkCommandPool inCommandPool, VkC
 	allocateInfo.commandPool = inCommandPool;
 	allocateInfo.level = inBufferLevel;
 
-	VK_CHECK(vkAllocateCommandBuffers(vkDevice, &allocateInfo, &result), "Failed to allocate command buffer!");
+	VK_CHECK(vkAllocateCommandBuffers(GetVkDevice(), &allocateInfo, &result), "Failed to allocate command buffer!");
 	return result;
 }
 
 void MyDevice::FreeCommandBuffer(VkCommandPool inCommandPool, VkCommandBuffer inCommandBuffer)
 {
-	vkFreeCommandBuffers(vkDevice, inCommandPool, 1, &inCommandBuffer);
+	vkFreeCommandBuffers(GetVkDevice(), inCommandPool, 1, &inCommandBuffer);
 }
 
-VkDescriptorSetLayout MyDevice::CreateDescriptorSetLayout(const VkDescriptorSetLayoutCreateInfo& inCreateInfo, const VkAllocationCallbacks* inCallbacks)
+auto MyDevice::CreateDescriptorSetLayout(const VkDescriptorSetLayoutCreateInfo& inCreateInfo, const VkAllocationCallbacks* inCallbacks) -> VkDescriptorSetLayout
 {
 	VkDescriptorSetLayout result = VK_NULL_HANDLE;
 
-	VK_CHECK(vkCreateDescriptorSetLayout(vkDevice, &inCreateInfo, inCallbacks, &result), "Failed to create descriptor set layout!");
+	VK_CHECK(vkCreateDescriptorSetLayout(GetVkDevice(), &inCreateInfo, inCallbacks, &result), "Failed to create descriptor set layout!");
 
 	return result;
 }
 
 void MyDevice::DestroyDescriptorSetLayout(VkDescriptorSetLayout inDescriptorSetLayout, const VkAllocationCallbacks* inCallbacks)
 {
-	vkDestroyDescriptorSetLayout(vkDevice, inDescriptorSetLayout, inCallbacks);
+	vkDestroyDescriptorSetLayout(GetVkDevice(), inDescriptorSetLayout, inCallbacks);
 }
 
-VkDescriptorPool MyDevice::CreateDescriptorPool(
+auto MyDevice::CreateDescriptorPool(
 	const VkDescriptorPoolCreateInfo& inCreateInfo,
-	const VkAllocationCallbacks* inCallbacks)
+	const VkAllocationCallbacks* inCallbacks) -> VkDescriptorPool
 {
 	VkDescriptorPool result;
 	VkResult processResult;
@@ -1200,24 +814,24 @@ VkDescriptorPool MyDevice::CreateDescriptorPool(
 	return result;
 }
 
-VkDescriptorPool MyDevice::CreateDescriptorPool(
+auto MyDevice::CreateDescriptorPool(
 	const VkDescriptorPoolCreateInfo& inCreateInfo, 
 	VkResult& outResult, 
-	const VkAllocationCallbacks* inCallbacks)
+	const VkAllocationCallbacks* inCallbacks) -> VkDescriptorPool
 {
 	VkDescriptorPool result = VK_NULL_HANDLE;
 
-	outResult = vkCreateDescriptorPool(vkDevice, &inCreateInfo, inCallbacks, &result);
+	outResult = vkCreateDescriptorPool(GetVkDevice(), &inCreateInfo, inCallbacks, &result);
 
 	return result;
 }
 
 void MyDevice::DestroyDescriptorPool(VkDescriptorPool inPoolToDestroy, const VkAllocationCallbacks* pCallbacks)
 {
-	vkDestroyDescriptorPool(vkDevice, inPoolToDestroy, pCallbacks);
+	vkDestroyDescriptorPool(GetVkDevice(), inPoolToDestroy, pCallbacks);
 }
 
-VkDescriptorSet MyDevice::AllocateDescriptorSet(VkDescriptorSetLayout inLayout, VkDescriptorPool inPool, const void* inNextPtr)
+auto MyDevice::AllocateDescriptorSet(VkDescriptorSetLayout inLayout, VkDescriptorPool inPool, const void* inNextPtr) -> VkDescriptorSet
 {
 	VkDescriptorSet result;
 	VkResult processResult;
@@ -1228,7 +842,7 @@ VkDescriptorSet MyDevice::AllocateDescriptorSet(VkDescriptorSetLayout inLayout, 
 	return result;
 }
 
-VkDescriptorSet MyDevice::AllocateDescriptorSet(VkDescriptorSetLayout inLayout, VkDescriptorPool inPool, VkResult& outResult, const void* inNextPtr)
+auto MyDevice::AllocateDescriptorSet(VkDescriptorSetLayout inLayout, VkDescriptorPool inPool, VkResult& outResult, const void* inNextPtr) -> VkDescriptorSet
 {
 	VkDescriptorSet result = VK_NULL_HANDLE;
 	VkDescriptorSetAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -1238,25 +852,25 @@ VkDescriptorSet MyDevice::AllocateDescriptorSet(VkDescriptorSetLayout inLayout, 
 	allocInfo.pNext = inNextPtr;
 	allocInfo.pSetLayouts = &inLayout;
 
-	outResult = vkAllocateDescriptorSets(vkDevice, &allocInfo, &result);
+	outResult = vkAllocateDescriptorSets(GetVkDevice(), &allocInfo, &result);
 
 	return result;
 }
 
-VkResult MyDevice::ResetDescriptorPool(VkDescriptorPool inDescriptorPool, VkDescriptorPoolResetFlags inFlags)
+auto MyDevice::ResetDescriptorPool(VkDescriptorPool inDescriptorPool, VkDescriptorPoolResetFlags inFlags) -> VkResult
 {
-	return vkResetDescriptorPool(vkDevice, inDescriptorPool, inFlags);
+	return vkResetDescriptorPool(GetVkDevice(), inDescriptorPool, inFlags);
 }
 
 auto MyDevice::FreeDescriptorSet(VkDescriptorPool inPool, VkDescriptorSet inSet) -> VkResult
 {
-	return vkFreeDescriptorSets(vkDevice, inPool, 1, &inSet);
+	return vkFreeDescriptorSets(GetVkDevice(), inPool, 1, &inSet);
 }
 
 void MyDevice::UpdateDescriptorSets(const std::vector<VkWriteDescriptorSet>& inWriteUpdates, const std::vector<VkCopyDescriptorSet>& inCopyUpdates)
 {
 	vkUpdateDescriptorSets(
-		vkDevice, 
+		GetVkDevice(),
 		static_cast<uint32_t>(inWriteUpdates.size()), 
 		inWriteUpdates.data(), 
 		static_cast<uint32_t>(inCopyUpdates.size()), 
@@ -1273,7 +887,7 @@ void MyDevice::UpdateDescriptorSets(const std::vector<VkCopyDescriptorSet>& inCo
 	UpdateDescriptorSets({}, inCopyUpdates);
 }
 
-VkPipelineCache MyDevice::CreatePipelineCache(const VkPipelineCacheCreateInfo& inCreateInfo, const VkAllocationCallbacks* pCallbacks)
+auto MyDevice::CreatePipelineCache(const VkPipelineCacheCreateInfo& inCreateInfo, const VkAllocationCallbacks* pCallbacks) -> VkPipelineCache
 {
 	VkResult processResult;
 	VkPipelineCache result;
@@ -1285,37 +899,37 @@ VkPipelineCache MyDevice::CreatePipelineCache(const VkPipelineCacheCreateInfo& i
 	return result;
 }
 
-VkPipelineCache MyDevice::CreatePipelineCache(const VkPipelineCacheCreateInfo& inCreateInfo, VkResult& outResult, const VkAllocationCallbacks* pCallbacks)
+auto MyDevice::CreatePipelineCache(const VkPipelineCacheCreateInfo& inCreateInfo, VkResult& outResult, const VkAllocationCallbacks* pCallbacks) -> VkPipelineCache
 {
 	VkPipelineCache result = VK_NULL_HANDLE;
 	
-	outResult = vkCreatePipelineCache(vkDevice, &inCreateInfo, pCallbacks, &result);
+	outResult = vkCreatePipelineCache(GetVkDevice(), &inCreateInfo, pCallbacks, &result);
 	
 	return result;
 }
 
 void MyDevice::DestroyPipelineCache(VkPipelineCache inPipelineCache, const VkAllocationCallbacks* pCallback)
 {
-	vkDestroyPipelineCache(vkDevice, inPipelineCache, pCallback);
+	vkDestroyPipelineCache(GetVkDevice(), inPipelineCache, pCallback);
 }
 
-VkResult MyDevice::GetPipelineCacheData(VkPipelineCache inPipelineCache, std::vector<char>& outCacheData)
+auto MyDevice::GetPipelineCacheData(VkPipelineCache inPipelineCache, std::vector<char>& outCacheData) -> VkResult
 {
 	VkResult result;
 	size_t dataSize;
 
-	result = vkGetPipelineCacheData(vkDevice, inPipelineCache, &dataSize, nullptr);
+	result = vkGetPipelineCacheData(GetVkDevice(), inPipelineCache, &dataSize, nullptr);
 	if (result == VK_SUCCESS)
 	{
 		outCacheData.clear();
 		outCacheData.resize(dataSize);
-		result = vkGetPipelineCacheData(vkDevice, inPipelineCache, &dataSize, outCacheData.data());
+		result = vkGetPipelineCacheData(GetVkDevice(), inPipelineCache, &dataSize, outCacheData.data());
 	}
 
 	return result;
 }
 
-VkPipeline MyDevice::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& inCreateInfo, VkPipelineCache inCache, const VkAllocationCallbacks* pAllocator)
+auto MyDevice::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& inCreateInfo, VkPipelineCache inCache, const VkAllocationCallbacks* pAllocator) -> VkPipeline
 {
 	VkPipeline result = VK_NULL_HANDLE;
 
@@ -1326,13 +940,13 @@ VkPipeline MyDevice::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& 
 	}
 	else
 	{
-		VK_CHECK(vkCreateGraphicsPipelines(vkDevice, inCache, 1, &inCreateInfo, pAllocator, &result), "Failed to create graphics pipeline!");
+		VK_CHECK(vkCreateGraphicsPipelines(GetVkDevice(), inCache, 1, &inCreateInfo, pAllocator, &result), "Failed to create graphics pipeline!");
 	}
 
     return result;
 }
 
-VkPipeline MyDevice::CreateComputePipeline(const VkComputePipelineCreateInfo& inCreateInfo, VkPipelineCache inCache, const VkAllocationCallbacks* pAllocator)
+auto MyDevice::CreateComputePipeline(const VkComputePipelineCreateInfo& inCreateInfo, VkPipelineCache inCache, const VkAllocationCallbacks* pAllocator) -> VkPipeline
 {
 	VkPipeline result = VK_NULL_HANDLE;
 
@@ -1343,13 +957,13 @@ VkPipeline MyDevice::CreateComputePipeline(const VkComputePipelineCreateInfo& in
 	}
 	else
 	{
-		VK_CHECK(vkCreateComputePipelines(vkDevice, inCache, 1, &inCreateInfo, pAllocator, &result), "Failed to create compute pipeline!");
+		VK_CHECK(vkCreateComputePipelines(GetVkDevice(), inCache, 1, &inCreateInfo, pAllocator, &result), "Failed to create compute pipeline!");
 	}
 
 	return result;
 }
 
-VkPipeline MyDevice::CreateRayTracingPipeline(const VkRayTracingPipelineCreateInfoKHR& inCreateInfo, VkPipelineCache inCache, VkDeferredOperationKHR inDeferredOperation, const VkAllocationCallbacks* pAllocator)
+auto MyDevice::CreateRayTracingPipeline(const VkRayTracingPipelineCreateInfoKHR& inCreateInfo, VkPipelineCache inCache, VkDeferredOperationKHR inDeferredOperation, const VkAllocationCallbacks* pAllocator) -> VkPipeline
 {
 	VkPipeline result = VK_NULL_HANDLE;
 
@@ -1361,7 +975,7 @@ VkPipeline MyDevice::CreateRayTracingPipeline(const VkRayTracingPipelineCreateIn
 	else
 	{
 		VK_CHECK(
-			vkCreateRayTracingPipelinesKHR(vkDevice, inDeferredOperation, inCache, 1, &inCreateInfo, pAllocator, &result),
+			vkCreateRayTracingPipelinesKHR(GetVkDevice(), inDeferredOperation, inCache, 1, &inCreateInfo, pAllocator, &result),
 			"Failed to create ray tracing pipeline!");
 	}
 
@@ -1392,23 +1006,23 @@ void MyDevice::DestroyPipeline(VkPipeline inPipeline, const VkAllocationCallback
 		}
 	}
 
-	vkDestroyPipeline(vkDevice, inPipeline, pAllocator);
+	vkDestroyPipeline(GetVkDevice(), inPipeline, pAllocator);
 }
 
-VkResult MyDevice::GetRayTracingShaderGroupHandles(VkPipeline inPipeline, uint32_t inFirstGroup, uint32_t inGroupCount, size_t inDataSize, void* outDataPtr)
+auto MyDevice::GetRayTracingShaderGroupHandles(VkPipeline inPipeline, uint32_t inFirstGroup, uint32_t inGroupCount, size_t inDataSize, void* outDataPtr) -> VkResult
 {
-	return vkGetRayTracingShaderGroupHandlesKHR(vkDevice, inPipeline, inFirstGroup, inGroupCount, inDataSize, outDataPtr);
+	return vkGetRayTracingShaderGroupHandlesKHR(GetVkDevice(), inPipeline, inFirstGroup, inGroupCount, inDataSize, outDataPtr);
 }
 
-VkResult MyDevice::GetFenceStatus(VkFence inFence)
+auto MyDevice::GetFenceStatus(VkFence inFence) -> VkResult
 {
-	return vkGetFenceStatus(vkDevice, inFence);
+	return vkGetFenceStatus(GetVkDevice(), inFence);
 }
 
-VkResult MyDevice::WaitForFences(const std::vector<VkFence>& inFencesToWait, bool inWaitAll, uint64_t inTimeout)
+auto MyDevice::WaitForFences(const std::vector<VkFence>& inFencesToWait, bool inWaitAll, uint64_t inTimeout) -> VkResult
 {
 	return vkWaitForFences(
-		vkDevice, 
+		GetVkDevice(),
 		static_cast<uint32_t>(inFencesToWait.size()), 
 		inFencesToWait.data(), 
 		inWaitAll ? VK_TRUE : VK_FALSE, 
@@ -1419,7 +1033,7 @@ auto MyDevice::CreateCommandPool(const VkCommandPoolCreateInfo& inCreateInfo, co
 {
 	VkCommandPool result = VK_NULL_HANDLE;
 
-	VK_CHECK(vkCreateCommandPool(vkDevice, &inCreateInfo, pAllocator, &result));
+	VK_CHECK(vkCreateCommandPool(GetVkDevice(), &inCreateInfo, pAllocator, &result));
 
 
 	return result;
@@ -1427,97 +1041,97 @@ auto MyDevice::CreateCommandPool(const VkCommandPoolCreateInfo& inCreateInfo, co
 
 auto MyDevice::ResetCommandPool(VkCommandPool inCommandPool, VkCommandPoolResetFlags inFlags) -> VkResult
 {
-	return vkResetCommandPool(vkDevice, inCommandPool, inFlags);
+	return vkResetCommandPool(GetVkDevice(), inCommandPool, inFlags);
 }
 
 void MyDevice::DestroyCommandPool(VkCommandPool inCommandPoolToDestroy, const VkAllocationCallbacks* pAllocator)
 {
 
-	vkDestroyCommandPool(vkDevice, inCommandPoolToDestroy, pAllocator);
+	vkDestroyCommandPool(GetVkDevice(), inCommandPoolToDestroy, pAllocator);
 }
 
-VkBuffer MyDevice::CreateBuffer(const VkBufferCreateInfo& inCreateInfo, const VkAllocationCallbacks* pAllocator)
+auto MyDevice::CreateBuffer(const VkBufferCreateInfo& inCreateInfo, const VkAllocationCallbacks* pAllocator) -> VkBuffer
 {
 	VkBuffer result = VK_NULL_HANDLE;
 
-	VK_CHECK(vkCreateBuffer(vkDevice, &inCreateInfo, pAllocator, &result), "Failed to create a VkBuffer!");
+	VK_CHECK(vkCreateBuffer(GetVkDevice(), &inCreateInfo, pAllocator, &result), "Failed to create a VkBuffer!");
 
 	return result;
 }
 
-VkDeviceAddress MyDevice::GetBufferDeviceAddress(const VkBufferDeviceAddressInfo& inAddrInfo)
+auto MyDevice::GetBufferDeviceAddress(const VkBufferDeviceAddressInfo& inAddrInfo) -> VkDeviceAddress
 {
-	return vkGetBufferDeviceAddress(vkDevice, &inAddrInfo);
+	return vkGetBufferDeviceAddress(GetVkDevice(), &inAddrInfo);
 }
 
 void MyDevice::DestroyBuffer(VkBuffer inBufferToDestroy, const VkAllocationCallbacks* pAllocator)
 {
-	vkDestroyBuffer(vkDevice, inBufferToDestroy, pAllocator);
+	vkDestroyBuffer(GetVkDevice(), inBufferToDestroy, pAllocator);
 }
 
-VkBufferView MyDevice::CreateBufferView(const VkBufferViewCreateInfo& inCreateInfo, const VkAllocationCallbacks* pAllocator)
+auto MyDevice::CreateBufferView(const VkBufferViewCreateInfo& inCreateInfo, const VkAllocationCallbacks* pAllocator) -> VkBufferView
 {
 	VkBufferView result = VK_NULL_HANDLE;
 
-	VK_CHECK(vkCreateBufferView(vkDevice, &inCreateInfo, pAllocator, &result));
+	VK_CHECK(vkCreateBufferView(GetVkDevice(), &inCreateInfo, pAllocator, &result));
 
 	return result;
 }
 
 void MyDevice::DestroyBufferView(VkBufferView inBufferView, const VkAllocationCallbacks* pAllocator)
 {
-	vkDestroyBufferView(vkDevice, inBufferView, pAllocator);
+	vkDestroyBufferView(GetVkDevice(), inBufferView, pAllocator);
 }
 
-VkImage MyDevice::CreateImage(const VkImageCreateInfo& inCreateInfo, const VkAllocationCallbacks* pAllocator)
+auto MyDevice::CreateImage(const VkImageCreateInfo& inCreateInfo, const VkAllocationCallbacks* pAllocator) -> VkImage
 {
 	VkImage result = VK_NULL_HANDLE;
 
-	VK_CHECK(vkCreateImage(vkDevice, &inCreateInfo, pAllocator, &result));
+	VK_CHECK(vkCreateImage(GetVkDevice(), &inCreateInfo, pAllocator, &result));
 
 	return result;
 }
 
 void MyDevice::DestroyImage(VkImage image, const VkAllocationCallbacks* pAllocator)
 {
-	vkDestroyImage(vkDevice, image, pAllocator);
+	vkDestroyImage(GetVkDevice(), image, pAllocator);
 }
 
 auto MyDevice::CreateImageView(const VkImageViewCreateInfo& inCreateInfo, const VkAllocationCallbacks* pAllocator) -> VkImageView
 {
 	VkImageView result = VK_NULL_HANDLE;
 
-	VK_CHECK(vkCreateImageView(vkDevice, &inCreateInfo, pAllocator, &result), "Failed to create image view!");
+	VK_CHECK(vkCreateImageView(GetVkDevice(), &inCreateInfo, pAllocator, &result), "Failed to create image view!");
 
     return result;
 }
 
 void MyDevice::DestroyImageView(VkImageView inView, const VkAllocationCallbacks* pAllocator)
 {
-	vkDestroyImageView(vkDevice, inView, pAllocator);
+	vkDestroyImageView(GetVkDevice(), inView, pAllocator);
 }
 
 void MyDevice::GetAccelerationStructureBuildSizes(VkAccelerationStructureBuildTypeKHR inBuildType, const VkAccelerationStructureBuildGeometryInfoKHR& inBuildInfo, const std::vector<uint32_t>& inMaxPrimitiveCounts, VkAccelerationStructureBuildSizesInfoKHR& outSizeInfo)
 {
-	vkGetAccelerationStructureBuildSizesKHR(vkDevice, inBuildType, &inBuildInfo, inMaxPrimitiveCounts.data(), &outSizeInfo);
+	vkGetAccelerationStructureBuildSizesKHR(GetVkDevice(), inBuildType, &inBuildInfo, inMaxPrimitiveCounts.data(), &outSizeInfo);
 }
 
-VkAccelerationStructureKHR MyDevice::CreateAccelerationStructure(const VkAccelerationStructureCreateInfoKHR& inCreateInfo, const VkAllocationCallbacks* pAllocator)
+auto MyDevice::CreateAccelerationStructure(const VkAccelerationStructureCreateInfoKHR& inCreateInfo, const VkAllocationCallbacks* pAllocator) -> VkAccelerationStructureKHR
 {
 	VkAccelerationStructureKHR result = VK_NULL_HANDLE;
 
-	VK_CHECK(vkCreateAccelerationStructureKHR(vkDevice, &inCreateInfo, pAllocator, &result), "Failed to create acceleration structure!");
+	VK_CHECK(vkCreateAccelerationStructureKHR(GetVkDevice(), &inCreateInfo, pAllocator, &result), "Failed to create acceleration structure!");
 	
 	return result;
 }
 
-VkDeviceAddress MyDevice::GetAccelerationStructureDeviceAddress(const VkAccelerationStructureDeviceAddressInfoKHR& inInfo)
+auto MyDevice::GetAccelerationStructureDeviceAddress(const VkAccelerationStructureDeviceAddressInfoKHR& inInfo) -> VkDeviceAddress
 {
 	// Provided by VK_KHR_acceleration_structure
-	return vkGetAccelerationStructureDeviceAddressKHR(vkDevice, &inInfo);
+	return vkGetAccelerationStructureDeviceAddressKHR(GetVkDevice(), &inInfo);
 }
 
-MyDevice& MyDevice::GetInstance()
+auto MyDevice::GetInstance() -> MyDevice&
 {
 	if (s_uptrInstance.get() == nullptr)
 	{
@@ -1528,12 +1142,12 @@ MyDevice& MyDevice::GetInstance()
 
 void MyDevice::_RequireComputeBuildQueue(QueueFamilyType inQueue) const
 {
-    CHECK_TRUE(vkPhysicalDevice != VK_NULL_HANDLE && vkGetPhysicalDeviceQueueFamilyProperties != nullptr,
+    CHECK_TRUE(GetVkPhysicalDevice() != VK_NULL_HANDLE && vkGetPhysicalDeviceQueueFamilyProperties != nullptr,
         "Acceleration structure builds require initialized physical device queue properties!");
     uint32_t count = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(vkPhysicalDevice, &count, nullptr);
+    vkGetPhysicalDeviceQueueFamilyProperties(GetVkPhysicalDevice(), &count, nullptr);
     std::vector<VkQueueFamilyProperties> properties(count);
-    vkGetPhysicalDeviceQueueFamilyProperties(vkPhysicalDevice, &count, properties.data());
+    vkGetPhysicalDeviceQueueFamilyProperties(GetVkPhysicalDevice(), &count, properties.data());
     const auto family = GetQueueFamilyIndexOfType(inQueue);
     CHECK_TRUE(family < count && (properties[family].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0,
         "Acceleration structure builds require a compute-capable queue family!");

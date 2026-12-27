@@ -1,4 +1,5 @@
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "clas_buffer_test_fixture.h"
 #include "my_vulkan/render_context/private/submission_manager.h"
 
@@ -177,12 +178,12 @@ struct InlineExecutionTestProbe
     {
         NativeState state;
         MyDevice& device = MyDevice::GetInstance();
-        VkDevice oldDevice = std::exchange(device.vkDevice, Handle<VkDevice>(1));
-        VkQueue graphics = std::exchange(device.m_vkGraphicsQueue, Handle<VkQueue>(10));
-        VkQueue compute = std::exchange(device.m_vkComputeQueue, Handle<VkQueue>(10));
-        VkQueue transfer = std::exchange(device.m_vkTransferQueue, Handle<VkQueue>(11));
-        VkQueue present = std::exchange(device.m_vkPresentQueue, Handle<VkQueue>(12));
-        std::optional<uint32_t> family = std::exchange(device.queueFamilyIndices.graphicsAndComputeFamily, 7u);
+        VkDevice oldDevice = std::exchange(DeviceCoreTestProbe::Device(device), Handle<VkDevice>(1));
+        VkQueue graphics = std::exchange(device.m_core.graphicsQueue, Handle<VkQueue>(10));
+        VkQueue compute = std::exchange(device.m_core.computeQueue, Handle<VkQueue>(10));
+        VkQueue transfer = std::exchange(device.m_core.transferQueue, Handle<VkQueue>(11));
+        VkQueue present = std::exchange(device.m_core.presentQueue, Handle<VkQueue>(12));
+        std::optional<uint32_t> family = std::exchange(DeviceCoreTestProbe::Families(device).graphicsAndComputeFamily, 7u);
         ScopedFunction<PFN_vkCreateCommandPool> createPool{vkCreateCommandPool, CreatePool};
         ScopedFunction<PFN_vkDestroyCommandPool> destroyPool{vkDestroyCommandPool, DestroyPool};
         ScopedFunction<PFN_vkAllocateCommandBuffers> allocate{vkAllocateCommandBuffers, Allocate};
@@ -200,14 +201,14 @@ struct InlineExecutionTestProbe
         Scope() { hooks = &state; }
         ~Scope()
         {
-            device.vkDevice = oldDevice;
+            DeviceCoreTestProbe::Device(device) = oldDevice;
             device._DestroyInlineExecution();
             hooks = nullptr;
-            device.m_vkGraphicsQueue = graphics;
-            device.m_vkComputeQueue = compute;
-            device.m_vkTransferQueue = transfer;
-            device.m_vkPresentQueue = present;
-            device.queueFamilyIndices.graphicsAndComputeFamily = family;
+            device.m_core.graphicsQueue = graphics;
+            device.m_core.computeQueue = compute;
+            device.m_core.transferQueue = transfer;
+            device.m_core.presentQueue = present;
+            DeviceCoreTestProbe::Families(device).graphicsAndComputeFamily = family;
         }
     };
 
@@ -217,7 +218,7 @@ struct InlineExecutionTestProbe
         SubmissionManager graphics;
         SubmissionManager transfer;
         auto& device = scope.device;
-        auto held = device._AcquireQueueHostLock(device.m_vkComputeQueue);
+        auto held = device._AcquireQueueHostLock(device.m_core.computeQueue);
         std::promise<void> started;
         auto shared = std::async(std::launch::async, [&] {
             started.set_value();
@@ -232,7 +233,7 @@ struct InlineExecutionTestProbe
         distinct.get();
         CHECK_TRUE(distinctFinished && sharedBlocked, "Aliased COMPUTE/GRAPHICS submissions must serialize while TRANSFER runs independently!");
 
-        auto present = device._AcquireQueueHostLock(device.m_vkPresentQueue);
+        auto present = device._AcquireQueueHostLock(device.m_core.presentQueue);
         auto idle = std::async(std::launch::async, [&] { device.WaitIdle(); });
         const bool idleBlocked = idle.wait_for(100ms) == std::future_status::timeout;
         present = {};
@@ -244,7 +245,7 @@ struct InlineExecutionTestProbe
     {
         Scope scope;
         auto& device = scope.device;
-        const ScopedFunction presentQueue(device.m_vkPresentQueue, device.m_vkGraphicsQueue);
+        const ScopedFunction presentQueue(device.m_core.presentQueue, device.m_core.graphicsQueue);
         const ScopedFunction swapchain(device.m_swapchain.generation,
             MakeIntrusive<VulkanDetail::SwapchainResource>(Handle<VkSwapchainKHR>(30), [](VkSwapchainKHR) {}));
         const ScopedFunction<PFN_vkQueuePresentKHR> nativePresent(vkQueuePresentKHR, Present);
@@ -255,7 +256,7 @@ struct InlineExecutionTestProbe
         const std::unique_ptr<MyDevice, decltype(restoreImages)> imageScope(&device, std::move(restoreImages));
         auto ownedImage = std::unique_ptr<SwapchainImage>(new SwapchainImage(0));
         auto& image = *ownedImage;
-        image.m_renderFinishedDevice = device.vkDevice;
+        image.m_renderFinishedDevice = device.GetVkDevice();
         image.m_renderFinishedSemaphore = Handle<VkSemaphore>(31);
         image._SetAcquireSemaphore(Handle<VkSemaphore>(32));
         image._CommitAcquireWait();
@@ -297,7 +298,7 @@ struct InlineExecutionTestProbe
         scope.state.enteredWait = &entered;
         scope.state.releaseWait = release.get_future().share();
         std::promise<void> recorded;
-        auto held = device._AcquireQueueHostLock(device.m_vkGraphicsQueue);
+        auto held = device._AcquireQueueHostLock(device.m_core.graphicsQueue);
         auto first = std::async(std::launch::async, [&] {
             device._ExecuteInlineAndWait([&](VkCommandBuffer command) {
                 CHECK_TRUE(command == Handle<VkCommandBuffer>(21), "Unexpected command buffer during inline recording!");
@@ -350,7 +351,7 @@ struct InlineExecutionTestProbe
         expectFailure(false);
         CHECK_TRUE(scope.state.statusResults.empty(), "Fence recovery stopped before establishing completion!");
         execute(false);
-        device.vkDevice = VK_NULL_HANDLE;
+        DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
         device._DestroyInlineExecution();
         CHECK_TRUE(scope.state.submitted == 2 && scope.state.destroyedPools == scope.state.createdPools &&
             scope.state.destroyedFences == scope.state.createdFences,

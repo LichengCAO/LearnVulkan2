@@ -127,12 +127,8 @@ void glfwWaitEvents()
     stub.window.resize(&stub.window, 800, 600);
 }
 
-// Resolve the remaining Device references without linking GLFW's Vulkan helpers.
+// The core suite supplies glfwCreateWindowSurface and the Vulkan loader.
 auto glfwGetRequiredInstanceExtensions(uint32_t* count) -> const char** { *count = 0; return nullptr; }
-auto glfwCreateWindowSurface(VkInstance, GLFWwindow*, const VkAllocationCallbacks*, VkSurfaceKHR*) -> VkResult
-{
-    return VK_ERROR_INITIALIZATION_FAILED;
-}
 }
 
 namespace
@@ -209,6 +205,8 @@ struct WindowTestProbe
     }
 };
 
+void RunCoreOwnerTests();
+
 auto main() -> int
 {
     try
@@ -216,6 +214,9 @@ auto main() -> int
         WindowTestProbe::Run();
         CHECK_TRUE(stub.inits == 4 && stub.creates == 3 && stub.destroys == 2 && stub.terminations == 3 &&
             !stub.initialized && !stub.live && !stub.invalid, "Unbalanced window lifetime!");
+        RunCoreOwnerTests();
+        CHECK_TRUE(!stub.invalid && !stub.live && !stub.initialized && stub.inits == stub.terminations + 1 &&
+            stub.creates == stub.destroys + 1 && stub.idleCalls == 1, "Unbalanced window lifetime after Device tests!");
     }
     catch (const std::exception& error)
     {

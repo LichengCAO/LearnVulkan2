@@ -1,5 +1,6 @@
 #include "common.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/allocator/private/descriptor_set_layout_allocator.h"
 #include "my_vulkan/allocator/private/sampler_allocator.h"
 #include "my_vulkan/resource/descriptor.h"
@@ -194,7 +195,7 @@ void VKAPI_PTR Update(VkDevice, uint32_t count, const VkWriteDescriptorSet* writ
 struct Environment
 {
     NativeState native;
-    VkDevice previousDevice = MyDevice::GetInstance().vkDevice;
+    VkDevice previousDevice = MyDevice::GetInstance().GetVkDevice();
     PFN_vkCreateDescriptorSetLayout previousLayout = vkCreateDescriptorSetLayout;
     PFN_vkDestroyDescriptorSetLayout previousDestroyLayout = vkDestroyDescriptorSetLayout;
     PFN_vkCreateDescriptorPool previousCreate = vkCreateDescriptorPool;
@@ -207,7 +208,7 @@ struct Environment
     Environment()
     {
         state = &native;
-        MyDevice::GetInstance().vkDevice = Handle<VkDevice>(1);
+        DeviceCoreTestProbe::Device() = Handle<VkDevice>(1);
         vkCreateDescriptorSetLayout = CreateLayout; vkDestroyDescriptorSetLayout = DestroyLayout;
         vkCreateDescriptorPool = CreatePool; vkDestroyDescriptorPool = DestroyPool;
         vkAllocateDescriptorSets = Allocate; vkFreeDescriptorSets = Free;
@@ -221,7 +222,7 @@ struct Environment
         auto allocator = DescriptorPoolTestProbe::Exchange(std::move(previousAllocator));
         if (allocator) allocator->Destroy();
         allocator.reset();
-        MyDevice::GetInstance().vkDevice = previousDevice;
+        DeviceCoreTestProbe::Device() = previousDevice;
         vkCreateDescriptorSetLayout = previousLayout; vkDestroyDescriptorSetLayout = previousDestroyLayout;
         vkCreateDescriptorPool = previousCreate; vkDestroyDescriptorPool = previousDestroy;
         vkAllocateDescriptorSets = previousAllocate; vkFreeDescriptorSets = previousFree;
@@ -320,9 +321,9 @@ void TestLayoutDeviceGuardsAndRetry()
     DescriptorSetLayoutCreateInfo info;
     info.SetBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT);
     DescriptorSetLayout layout;
-    device.vkDevice = VK_NULL_HANDLE;
+    DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
     ExpectFailure([&] { device.GetOrCreateDescriptorSetLayout(layout, info); });
-    device.vkDevice = Handle<VkDevice>(1);
+    DeviceCoreTestProbe::Device(device) = Handle<VkDevice>(1);
     auto allocator = DescriptorPoolTestProbe::Exchange({});
     ExpectFailure([&] { device.GetOrCreateDescriptorSetLayout(layout, info); });
     static_cast<void>(DescriptorPoolTestProbe::Exchange(std::move(allocator)));

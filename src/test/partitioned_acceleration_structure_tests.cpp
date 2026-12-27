@@ -1,5 +1,6 @@
 #include "clas_buffer_test_fixture.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/command/command_buffer.h"
 #include "my_vulkan/resource/partitioned_acceleration_structure.h"
 #include "my_vulkan/intrusive_ptr.h"
@@ -15,9 +16,9 @@
 struct PartitionedAccelerationStructureTestProbe
 {
     static auto Enable(bool value) -> bool
-    { return std::exchange(MyDevice::GetInstance().m_partitionedAccelerationStructureEnabled, value); }
+    { return std::exchange(MyDevice::GetInstance().m_core.partitionedAccelerationStructureEnabled, value); }
     static void SetComputeFamily(uint32_t value)
-    { MyDevice::GetInstance().queueFamilyIndices.graphicsAndComputeFamily = value; }
+    { DeviceCoreTestProbe::Families().graphicsAndComputeFamily = value; }
     static auto Count(const CommandBuffer& commands) -> size_t { return commands.m_commands.size(); }
     static void Record(const CommandBuffer& commands)
     { for (const auto* command : commands.m_commands) command->Record(reinterpret_cast<VkCommandBuffer>(uintptr_t{1})); }
@@ -107,7 +108,7 @@ namespace
         decltype(vkGetPartitionedAccelerationStructuresBuildSizesNV) sizes = std::exchange(vkGetPartitionedAccelerationStructuresBuildSizesNV, Sizes);
         decltype(vkCmdBuildPartitionedAccelerationStructuresNV) build = std::exchange(vkCmdBuildPartitionedAccelerationStructuresNV, Build);
         decltype(vkGetPhysicalDeviceQueueFamilyProperties) queues = std::exchange(vkGetPhysicalDeviceQueueFamilyProperties, Queues);
-        decltype(MyDevice::GetInstance().queueFamilyIndices) families = MyDevice::GetInstance().queueFamilyIndices;
+        MyDevice::QueueFamilyIndices families = MyDevice::GetInstance().GetQueueFamilyIndices();
         bool enabled = Probe::Enable(true);
         Hooks() { state = {}; Probe::SetComputeFamily(0); }
         ~Hooks()
@@ -116,7 +117,7 @@ namespace
             vkGetPartitionedAccelerationStructuresBuildSizesNV = sizes;
             vkCmdBuildPartitionedAccelerationStructuresNV = build;
             vkGetPhysicalDeviceQueueFamilyProperties = queues;
-            MyDevice::GetInstance().queueFamilyIndices = families;
+            DeviceCoreTestProbe::Families() = families;
             Probe::Enable(enabled);
         }
     };
@@ -162,10 +163,10 @@ namespace
         Probe::Enable(false); ExpectFailure([&] { owner.Create(info); }); Probe::Enable(true);
         CHECK_TRUE(!owner.IsValid() && state.queries == 0);
         auto& device = MyDevice::GetInstance();
-        const auto deviceHandle = std::exchange(device.vkDevice, VK_NULL_HANDLE);
-        ExpectFailure([&] { owner.Create(info); }); device.vkDevice = deviceHandle;
-        const auto physical = std::exchange(device.vkPhysicalDevice, VK_NULL_HANDLE);
-        ExpectFailure([&] { owner.Create(info); }); device.vkPhysicalDevice = physical;
+        const auto deviceHandle = std::exchange(DeviceCoreTestProbe::Device(device), VK_NULL_HANDLE);
+        ExpectFailure([&] { owner.Create(info); }); DeviceCoreTestProbe::Device(device) = deviceHandle;
+        const auto physical = std::exchange(DeviceCoreTestProbe::PhysicalDevice(device), VK_NULL_HANDLE);
+        ExpectFailure([&] { owner.Create(info); }); DeviceCoreTestProbe::PhysicalDevice(device) = physical;
         const auto sizeEntry = std::exchange(vkGetPartitionedAccelerationStructuresBuildSizesNV, nullptr);
         ExpectFailure([&] { owner.Create(info); }); vkGetPartitionedAccelerationStructuresBuildSizesNV = sizeEntry;
         CHECK_TRUE(state.queries == 0);
@@ -281,10 +282,10 @@ namespace
         CHECK_TRUE(ClasBufferTestFixture::LiveBufferCount() == 1 && state.builds == 0);
         // Release uses Buffer's saved dependencies and may run on another thread.
         auto& device = MyDevice::GetInstance();
-        const auto saved = std::exchange(device.vkDevice, VK_NULL_HANDLE);
+        const auto saved = std::exchange(DeviceCoreTestProbe::Device(device), VK_NULL_HANDLE);
         std::jthread release([resource = std::move(retained)] {});
         release.join();
-        device.vkDevice = saved;
+        DeviceCoreTestProbe::Device(device) = saved;
         CHECK_TRUE(ClasBufferTestFixture::LiveBufferCount() == 0 && state.builds == 0);
     }
 

@@ -1,5 +1,6 @@
 #include "common.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/allocator/private/descriptor_set_layout_allocator.h"
 #include "my_vulkan/allocator/private/pipeline_layout_allocator.h"
 #include "my_vulkan/allocator/private/pipeline_allocator.h"
@@ -133,11 +134,11 @@ struct CreateInfoFinalizeTestProbe
     }
     static void SetPushConstantLimit(uint32_t value)
     {
-        MyDevice::GetInstance().m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize = value;
+        MyDevice::GetInstance().m_core.device.physical_device.properties.limits.maxPushConstantsSize = value;
     }
     static void SetRayHandleProperties(uint32_t size, uint32_t alignment)
     {
-        auto& properties = MyDevice::GetInstance().m_cachedRayTracingProperties;
+        auto& properties = MyDevice::GetInstance().m_core.rayTracingProperties;
         properties.shaderGroupHandleSize = size;
         properties.shaderGroupHandleAlignment = alignment;
     }
@@ -145,9 +146,9 @@ struct CreateInfoFinalizeTestProbe
     // Keep the real allocator implementations while replacing singleton dependencies.
     struct DeviceScope final
     {
-        VkDevice device = MyDevice::GetInstance().vkDevice;
-        VkPhysicalDeviceProperties properties = MyDevice::GetInstance().m_cachedPhysicalDeviceProperties;
-        VkPhysicalDeviceRayTracingPipelinePropertiesKHR rayProperties = MyDevice::GetInstance().m_cachedRayTracingProperties;
+        VkDevice device = MyDevice::GetInstance().GetVkDevice();
+        VkPhysicalDeviceProperties properties = MyDevice::GetInstance().m_core.device.physical_device.properties;
+        VkPhysicalDeviceRayTracingPipelinePropertiesKHR rayProperties = MyDevice::GetInstance().m_core.rayTracingProperties;
         std::unique_ptr<DescriptorSetLayoutAllocator> descriptors;
         std::unique_ptr<PipelineLayoutAllocator> layouts;
         std::unique_ptr<GraphicsPipelineAllocator> graphics;
@@ -159,9 +160,9 @@ struct CreateInfoFinalizeTestProbe
         DeviceScope()
         {
             auto& instance = MyDevice::GetInstance();
-            instance.vkDevice = Handle<VkDevice>(1);
-            instance.m_cachedPhysicalDeviceProperties.limits.maxPushConstantsSize = 128;
-            auto& rt = instance.m_cachedRayTracingProperties;
+            DeviceCoreTestProbe::Device(instance) = Handle<VkDevice>(1);
+            instance.m_core.device.physical_device.properties.limits.maxPushConstantsSize = 128;
+            auto& rt = instance.m_core.rayTracingProperties;
             rt.maxRayRecursionDepth = 2;
             rt.shaderGroupHandleSize = 8;
             rt.shaderGroupHandleAlignment = 8;
@@ -174,19 +175,19 @@ struct CreateInfoFinalizeTestProbe
             passes = std::move(instance.m_uptrRenderTargetCache);
             modules = std::move(instance.m_uptrShaderModuleAllocator);
             instance.m_uptrShaderModuleAllocator = std::make_unique<VulkanDetail::ShaderModuleAllocator>();
-            instance.m_uptrShaderModuleAllocator->Create(instance.vkDevice);
+            instance.m_uptrShaderModuleAllocator->Create(instance.GetVkDevice());
             instance.m_uptrDescriptorSetLayoutAllocator = std::make_unique<DescriptorSetLayoutAllocator>();
             instance.m_uptrPipelineLayoutAllocator = std::make_unique<PipelineLayoutAllocator>();
             instance.m_uptrGraphicsPipelineAllocator = std::make_unique<GraphicsPipelineAllocator>();
             instance.m_uptrComputePipelineAllocator = std::make_unique<ComputePipelineAllocator>();
             instance.m_uptrRayTracingPipelineAllocator = std::make_unique<RayTracingPipelineAllocator>();
             instance.m_uptrRenderTargetCache = std::make_unique<VulkanDetail::RenderTargetCache>();
-            instance.m_uptrDescriptorSetLayoutAllocator->Create(instance.vkDevice);
-            instance.m_uptrPipelineLayoutAllocator->Create(instance.vkDevice);
-            instance.m_uptrGraphicsPipelineAllocator->Create(instance.vkDevice);
-            instance.m_uptrComputePipelineAllocator->Create(instance.vkDevice);
-            instance.m_uptrRayTracingPipelineAllocator->Create(instance.vkDevice);
-            instance.m_uptrRenderTargetCache->Create(instance.vkDevice);
+            instance.m_uptrDescriptorSetLayoutAllocator->Create(instance.GetVkDevice());
+            instance.m_uptrPipelineLayoutAllocator->Create(instance.GetVkDevice());
+            instance.m_uptrGraphicsPipelineAllocator->Create(instance.GetVkDevice());
+            instance.m_uptrComputePipelineAllocator->Create(instance.GetVkDevice());
+            instance.m_uptrRayTracingPipelineAllocator->Create(instance.GetVkDevice());
+            instance.m_uptrRenderTargetCache->Create(instance.GetVkDevice());
         }
         ~DeviceScope()
         {
@@ -198,9 +199,9 @@ struct CreateInfoFinalizeTestProbe
             instance.m_uptrRenderTargetCache = std::move(passes);
             instance.m_uptrPipelineLayoutAllocator = std::move(layouts);
             instance.m_uptrDescriptorSetLayoutAllocator = std::move(descriptors);
-            instance.vkDevice = device;
-            instance.m_cachedPhysicalDeviceProperties = properties;
-            instance.m_cachedRayTracingProperties = rayProperties;
+            DeviceCoreTestProbe::Device(instance) = device;
+            instance.m_core.device.physical_device.properties = properties;
+            instance.m_core.rayTracingProperties = rayProperties;
         }
         DeviceScope(const DeviceScope&) = delete;
         auto operator=(const DeviceScope&) -> DeviceScope& = delete;
@@ -614,10 +615,10 @@ void TestShaderModuleKeysSnapshotsAndGuards()
     CreateInfoFinalizeTestProbe::ExchangeModules(std::make_unique<VulkanDetail::ShaderModuleAllocator>());
     ExpectFailure([&] { CreateInfoFinalizeTestProbe::CreateModule(first, info); });
     CreateInfoFinalizeTestProbe::ExchangeModules(std::move(cache));
-    const auto savedDevice = device.vkDevice;
-    device.vkDevice = VK_NULL_HANDLE;
+    const auto savedDevice = device.GetVkDevice();
+    DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
     ExpectFailure([&] { CreateInfoFinalizeTestProbe::CreateModule(first, info); });
-    device.vkDevice = savedDevice;
+    DeviceCoreTestProbe::Device(device) = savedDevice;
     const auto create = vkCreateShaderModule;
     vkCreateShaderModule = nullptr;
     ExpectFailure([&] { CreateInfoFinalizeTestProbe::CreateModule(first, info); });
@@ -648,9 +649,9 @@ void TestShaderModuleKeysSnapshotsAndGuards()
         "Changed same-path code must miss even when its hash bucket contains different full words!");
     info.Reset(); otherInfo.Reset();
     cache = CreateInfoFinalizeTestProbe::ExchangeModules(nullptr);
-    device.vkDevice = CreateInfoFinalizeTestProbe::Handle<VkDevice>(1234);
+    DeviceCoreTestProbe::Device(device) = CreateInfoFinalizeTestProbe::Handle<VkDevice>(1234);
     cache->Destroy(); cache->Destroy();
-    device.vkDevice = savedDevice;
+    DeviceCoreTestProbe::Device(device) = savedDevice;
     CHECK_TRUE(environment.state.moduleDestroys == 2 &&
         environment.state.moduleDestroyDevices == std::vector<VkDevice>(2, savedDevice) &&
         std::string(original.pName) == "main" && reflection->name == "main",
@@ -875,7 +876,7 @@ void TestLayoutCacheAndIndependentMetadata()
     CHECK_TRUE(environment.state.liveLayouts.empty() && environment.state.layoutDestroys == live,
         "Cache teardown and repeated cleanup must release each successful native creation exactly once!");
     const auto afterTeardown = environment.state.calls;
-    device.vkDevice = VK_NULL_HANDLE;
+    DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
     second = {}; withPush = {}; ambiguous = {};
     CHECK_TRUE(environment.state.calls == afterTeardown && environment.state.layoutDestroys == live,
         "Surviving borrowed wrappers must clear without accessing a destroyed cache or device!");
@@ -891,10 +892,10 @@ void TestLayoutCreationDependenciesAndChildFailure()
     info.AddDescriptorSetLayout(set).Finalize();
     PipelineLayout target;
     const auto calls = environment.state.calls;
-    const auto nativeDevice = device.vkDevice;
-    device.vkDevice = VK_NULL_HANDLE;
+    const auto nativeDevice = device.GetVkDevice();
+    DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
     ExpectFailure([&] { device.GetOrCreatePipelineLayout(target, info); });
-    device.vkDevice = nativeDevice;
+    DeviceCoreTestProbe::Device(device) = nativeDevice;
     auto layouts = CreateInfoFinalizeTestProbe::ExchangeLayouts({});
     ExpectFailure([&] { device.GetOrCreatePipelineLayout(target, info); });
     CreateInfoFinalizeTestProbe::ExchangeLayouts(std::make_unique<PipelineLayoutAllocator>());
@@ -971,10 +972,10 @@ void TestComputeCreationDependencies()
     auto& device = MyDevice::GetInstance();
     ComputeShaderProgram target;
     const auto calls = environment.state.calls;
-    const auto nativeDevice = device.vkDevice;
-    device.vkDevice = VK_NULL_HANDLE;
+    const auto nativeDevice = device.GetVkDevice();
+    DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
     ExpectFailure([&] { device.CreateComputeShaderProgram(target, info); });
-    device.vkDevice = nativeDevice;
+    DeviceCoreTestProbe::Device(device) = nativeDevice;
     auto descriptors = CreateInfoFinalizeTestProbe::ExchangeDescriptors({});
     ExpectFailure([&] { device.CreateComputeShaderProgram(target, info); });
     CreateInfoFinalizeTestProbe::ExchangeDescriptors(std::make_unique<DescriptorSetLayoutAllocator>());
@@ -1385,10 +1386,10 @@ void TestRenderPassCreationDependencies()
     RenderPassDesc info;
     info.AddSubpass("main", SubpassDescription{});
     info.Finalize();
-    const auto nativeDevice = device.vkDevice;
-    device.vkDevice = VK_NULL_HANDLE;
+    const auto nativeDevice = device.GetVkDevice();
+    DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
     ExpectFailure([&] { (void)device.GetOrCreateRenderPass(info); });
-    device.vkDevice = nativeDevice;
+    DeviceCoreTestProbe::Device(device) = nativeDevice;
     auto passes = CreateInfoFinalizeTestProbe::ExchangePasses({});
     ExpectFailure([&] { (void)device.GetOrCreateRenderPass(info); });
     CreateInfoFinalizeTestProbe::ExchangePasses(std::make_unique<VulkanDetail::RenderTargetCache>());

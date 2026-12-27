@@ -1,5 +1,6 @@
 #include "common.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/allocator/private/sampler_allocator.h"
 #include <array>
 #include <atomic>
@@ -80,7 +81,7 @@ void VKAPI_PTR DestroySampler(VkDevice inDevice, VkSampler inSampler, const VkAl
 struct Environment
 {
     NativeState native;
-    VkDevice previousDevice = MyDevice::GetInstance().vkDevice;
+    VkDevice previousDevice = MyDevice::GetInstance().GetVkDevice();
     PFN_vkCreateSampler previousCreate = vkCreateSampler;
     PFN_vkDestroySampler previousDestroy = vkDestroySampler;
     std::unique_ptr<SamplerAllocator> previousAllocator;
@@ -88,7 +89,7 @@ struct Environment
     Environment()
     {
         state = &native;
-        MyDevice::GetInstance().vkDevice = Handle<VkDevice>(1);
+        DeviceCoreTestProbe::Device() = Handle<VkDevice>(1);
         vkCreateSampler = CreateSampler;
         vkDestroySampler = DestroySampler;
         auto allocator = std::make_unique<SamplerAllocator>();
@@ -108,7 +109,7 @@ struct Environment
     {
         auto allocator = SamplerCreationTestProbe::Exchange(std::move(previousAllocator));
         allocator.reset();
-        MyDevice::GetInstance().vkDevice = previousDevice;
+        DeviceCoreTestProbe::Device() = previousDevice;
         vkCreateSampler = previousCreate;
         vkDestroySampler = previousDestroy;
         state = nullptr;
@@ -177,7 +178,7 @@ void TestBorrowedValuesAndCacheLifetime()
         CHECK_TRUE(state->destroys == 2 && state->live.empty() && state->nativeReferences.empty(),
             "Cache destruction must reclaim every successful native creation exactly once!");
         // Borrowed values may still exist after invalidation, but must not be used with Vulkan.
-        device.vkDevice = VK_NULL_HANDLE;
+        DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
         Sampler staleCopy = surviving;
         staleCopy = {};
         CHECK_TRUE(state->destroys == 2, "Clearing a stale borrowed value must not access an unavailable device!");
@@ -196,11 +197,11 @@ void TestRejectedAndFailedCreation()
     CHECK_TRUE(sampler.GetVkSampler() == VK_NULL_HANDLE && state->attempts == 0,
         "Missing allocator must fail before native creation!");
     static_cast<void>(SamplerCreationTestProbe::Exchange(std::move(allocator)));
-    device.vkDevice = VK_NULL_HANDLE;
+    DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
     ExpectFailure([&] { device.GetOrCreateSampler(sampler, info); });
     CHECK_TRUE(sampler.GetVkSampler() == VK_NULL_HANDLE && state->attempts == 0,
         "Missing device must fail before native creation!");
-    device.vkDevice = Handle<VkDevice>(1);
+    DeviceCoreTestProbe::Device(device) = Handle<VkDevice>(1);
     state->result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     for (int attempt = 0; attempt < 3; ++attempt)
     {

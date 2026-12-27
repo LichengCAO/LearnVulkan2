@@ -73,7 +73,7 @@ auto SamplerAllocator::AllocateSamplerWithResult(const SamplerCreateInfo& inCrea
 	if (iter != m_mapInfoToSampler.end()) return { iter->second, VK_SUCCESS };
 
 	VkSampler sampler = VK_NULL_HANDLE;
-	const auto device = MyDevice::GetInstance().vkDevice;
+	const auto device = MyDevice::GetInstance().GetVkDevice();
 	const VkResult result = vkCreateSampler(device, &key.info, nullptr, &sampler);
 	if (result != VK_SUCCESS) return { VK_NULL_HANDLE, result };
 
@@ -105,7 +105,7 @@ auto SamplerAllocator::AllocateSampler(const SamplerCreateInfo& inCreateInfo)->V
 void SamplerAllocator::Destroy() noexcept
 {
 	if (m_mapInfoToSampler.empty()) return;
-	const auto device = MyDevice::GetInstance().vkDevice;
+	const auto device = MyDevice::GetInstance().GetVkDevice();
 	// Each entry owns one successful native creation, even when handles are equal.
 	for (const auto& [info, sampler] : m_mapInfoToSampler)
 		vkDestroySampler(device, sampler, nullptr);

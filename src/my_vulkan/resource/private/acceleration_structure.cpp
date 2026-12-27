@@ -96,7 +96,7 @@ namespace
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR };
         VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
         properties.pNext = &result;
-        vkGetPhysicalDeviceProperties2(device.vkPhysicalDevice, &properties);
+        vkGetPhysicalDeviceProperties2(device.GetVkPhysicalDevice(), &properties);
         CHECK_TRUE(result.minAccelerationStructureScratchOffsetAlignment != 0,
             "Acceleration structure scratch alignment is invalid!");
         if (inLayout.buildGeometryInfo.type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
@@ -109,7 +109,7 @@ namespace
                 if (inLayout.geometries[i].geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
                 {
                     VkFormatProperties formatProperties{};
-                    vkGetPhysicalDeviceFormatProperties(device.vkPhysicalDevice,
+                    vkGetPhysicalDeviceFormatProperties(device.GetVkPhysicalDevice(),
                         inLayout.geometries[i].geometry.triangles.vertexFormat, &formatProperties);
                     CHECK_TRUE(CONTAIN_BITS(formatProperties.bufferFeatures,
                         VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR),
@@ -289,7 +289,7 @@ void BottomLevelAccelStruct::Create(const BottomLevelAccelStructCreateInfo& inCr
         return;
     }
     auto& device = MyDevice::GetInstance();
-    CHECK_TRUE(device.vkDevice != VK_NULL_HANDLE && device.vkPhysicalDevice != VK_NULL_HANDLE &&
+    CHECK_TRUE(device.GetVkDevice() != VK_NULL_HANDLE && device.GetVkPhysicalDevice() != VK_NULL_HANDLE &&
         device.GetMemoryAllocator() != nullptr && device.GetMemoryAllocator()->IsValid(),
         "BLAS creation requires initialized Device dependencies!");
     CHECK_TRUE(vkGetPhysicalDeviceProperties2 && vkGetPhysicalDeviceFormatProperties &&
@@ -300,7 +300,7 @@ void BottomLevelAccelStruct::Create(const BottomLevelAccelStructCreateInfo& inCr
     const auto properties = QueryProperties(layout);
     const auto sizes = QuerySizes(layout);
     auto storage = std::make_unique<VulkanDetail::AccelerationStructureStorage>();
-    storage->device = device.vkDevice;
+    storage->device = device.GetVkDevice();
     storage->buffer = CreateBackingBuffer(sizes.accelerationStructureSize);
     VkAccelerationStructureCreateInfoKHR nativeInfo{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR };
     nativeInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
@@ -330,7 +330,7 @@ void TopLevelAccelStruct::Create(const TopLevelAccelStructCreateInfo& inCreateIn
 {
     CHECK_TRUE(!IsValid(), "TLAS Create requires an empty target!");
     auto& device = MyDevice::GetInstance();
-    CHECK_TRUE(device.vkDevice != VK_NULL_HANDLE && device.vkPhysicalDevice != VK_NULL_HANDLE &&
+    CHECK_TRUE(device.GetVkDevice() != VK_NULL_HANDLE && device.GetVkPhysicalDevice() != VK_NULL_HANDLE &&
         device.GetMemoryAllocator() != nullptr && device.GetMemoryAllocator()->IsValid(),
         "TLAS creation requires initialized Device dependencies!");
     CHECK_TRUE(vkGetPhysicalDeviceProperties2 && vkGetAccelerationStructureBuildSizesKHR &&
@@ -340,7 +340,7 @@ void TopLevelAccelStruct::Create(const TopLevelAccelStructCreateInfo& inCreateIn
     const auto properties = QueryProperties(layout);
     const auto sizes = QuerySizes(layout);
     auto storage = std::make_unique<VulkanDetail::AccelerationStructureStorage>();
-    storage->device = device.vkDevice;
+    storage->device = device.GetVkDevice();
     storage->buffer = CreateBackingBuffer(sizes.accelerationStructureSize);
     VkAccelerationStructureCreateInfoKHR nativeInfo{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR };
     nativeInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;

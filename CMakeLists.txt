@@ -41,6 +41,7 @@ set(RUNTIME_SOURCES
     src/my_vulkan/command/command_pool.cpp
     src/my_vulkan/command/private/command.cpp
     src/my_vulkan/command/private/stored_commands.cpp
+    src/my_vulkan/core_owner.cpp
     src/my_vulkan/device.cpp
     src/my_vulkan/pipeline/private/compute_shader_program.cpp
     src/my_vulkan/pipeline/private/framebuffer_desc.cpp
@@ -102,6 +103,7 @@ if(LVK2_BUILD_TESTS)
         src/test/compute_ray_tracing_pipeline_allocator_tests.cpp
         src/test/create_info_finalize_tests.cpp
         src/test/descriptor_pool_tests.cpp
+        src/test/device_core_test_probe.h
         src/test/graphics_pipeline_allocator_tests.cpp
         src/test/inline_execution_tests.cpp
         src/test/main.cpp
@@ -127,7 +129,13 @@ if(LVK2_BUILD_TESTS)
     # object definitions. The swapchain suite always uses the null platform.
     get_target_property(glfw_type glfw TYPE)
     if(glfw_type STREQUAL "STATIC_LIBRARY")
-        add_executable(window_owner_tests src/test/window_owner_tests.cpp)
+        # Supply the loader only in this executable. The production core and
+        # vk-bootstrap then initialize through the stub Vulkan entry points.
+        add_executable(window_owner_tests
+            src/test/window_owner_tests.cpp
+            src/test/core_owner_tests.cpp
+            src/my_vulkan/core_owner.cpp)
+        target_compile_definitions(window_owner_tests PRIVATE volkInitialize=InitializeTestVolk)
         target_link_libraries(window_owner_tests PRIVATE LVK2::lvk2)
         if(MSVC)
             target_compile_options(window_owner_tests PRIVATE /EHsc)

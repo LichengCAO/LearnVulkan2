@@ -1,5 +1,6 @@
 #include "my_vulkan/command/command_buffer.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/render_context/device_context.h"
 #include "my_vulkan/resource/cluster_acceleration_structure.h"
 #include "my_vulkan/resource/acceleration_structure.h"
@@ -1417,18 +1418,18 @@ public:
 
         const ScopedValue singleton(MyDevice::s_uptrInstance, std::make_unique<MyDevice>());
         auto& device = MyDevice::GetInstance();
-        device.vkInstance = native.instance;
-        device.vkPhysicalDevice = native.physicalDevice;
-        device.vkDevice = native.device;
-        device.queueFamilyIndices.graphicsAndComputeFamily = native.queueFamily;
-        device.queueFamilyIndices.transferFamily = native.queueFamily;
-        device.m_vkGraphicsQueue = native.queue;
-        device.m_vkComputeQueue = native.queue;
-        device.m_vkTransferQueue = native.queue;
-        device.m_cachedPhysicalDeviceProperties = native.properties;
-        device.m_clusterAccelerationStructureEnabled = !native.partitionedMode;
-        if (!native.partitionedMode) device.m_clusterAccelerationStructureRevision = native.clusterRevision;
-        device.m_partitionedAccelerationStructureEnabled = native.partitionedMode;
+        DeviceCoreTestProbe::Instance(device) = native.instance;
+        DeviceCoreTestProbe::PhysicalDevice(device) = native.physicalDevice;
+        DeviceCoreTestProbe::Device(device) = native.device;
+        DeviceCoreTestProbe::Families(device).graphicsAndComputeFamily = native.queueFamily;
+        DeviceCoreTestProbe::Families(device).transferFamily = native.queueFamily;
+        device.m_core.graphicsQueue = native.queue;
+        device.m_core.computeQueue = native.queue;
+        device.m_core.transferQueue = native.queue;
+        device.m_core.device.physical_device.properties = native.properties;
+        device.m_core.clusterAccelerationStructureEnabled = !native.partitionedMode;
+        if (!native.partitionedMode) device.m_core.clusterAccelerationStructureRevision = native.clusterRevision;
+        device.m_core.partitionedAccelerationStructureEnabled = native.partitionedMode;
         device._CreateMemoryAllocator();
         const auto destroyInlineExecution = [](MyDevice* owner) { owner->_DestroyInlineExecution(); };
         const std::unique_ptr<MyDevice, decltype(destroyInlineExecution)> inlineExecutionCleanup(&device, destroyInlineExecution);

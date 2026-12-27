@@ -1,5 +1,6 @@
 #include "common.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/command/command_pool.h"
 #include "my_vulkan/render_context/private/frame_slot.h"
 #include <atomic>
@@ -78,8 +79,8 @@ template<class F> void Fails(F&& function)
 }
 struct Environment
 {
-    VkDevice device = MyDevice::GetInstance().vkDevice;
-    decltype(MyDevice::GetInstance().queueFamilyIndices) families = MyDevice::GetInstance().queueFamilyIndices;
+    VkDevice device = MyDevice::GetInstance().GetVkDevice();
+    MyDevice::QueueFamilyIndices families = MyDevice::GetInstance().GetQueueFamilyIndices();
     PFN_vkCreateCommandPool create = vkCreateCommandPool;
     PFN_vkDestroyCommandPool destroy = vkDestroyCommandPool;
     PFN_vkAllocateCommandBuffers allocate = vkAllocateCommandBuffers;
@@ -90,16 +91,16 @@ struct Environment
     {
         creates = destroys = frees = waits = allocations = 0;
         createResult = resetResult = VK_SUCCESS;
-        MyDevice::GetInstance().vkDevice = Handle<VkDevice>(1);
-        MyDevice::GetInstance().queueFamilyIndices.graphicsFamily = 3;
+        DeviceCoreTestProbe::Device() = Handle<VkDevice>(1);
+        DeviceCoreTestProbe::Families().graphicsFamily = 3;
         vkCreateCommandPool = Create; vkDestroyCommandPool = Destroy;
         vkAllocateCommandBuffers = Allocate; vkFreeCommandBuffers = Free;
         vkResetCommandPool = Reset; vkDeviceWaitIdle = Wait;
     }
     ~Environment()
     {
-        MyDevice::GetInstance().vkDevice = device;
-        MyDevice::GetInstance().queueFamilyIndices = families;
+        DeviceCoreTestProbe::Device() = device;
+        DeviceCoreTestProbe::Families() = families;
         vkCreateCommandPool = create; vkDestroyCommandPool = destroy;
         vkAllocateCommandBuffers = allocate; vkFreeCommandBuffers = free;
         vkResetCommandPool = reset; vkDeviceWaitIdle = wait;
@@ -139,13 +140,13 @@ void RunCommandPoolTests()
     {
         CommandPool pool;
         auto attempts = creates.load();
-        MyDevice::GetInstance().vkDevice = VK_NULL_HANDLE;
+        DeviceCoreTestProbe::Device() = VK_NULL_HANDLE;
         Fails([&] { pool.Create(info); });
-        MyDevice::GetInstance().vkDevice = Handle<VkDevice>(1);
-        MyDevice::GetInstance().queueFamilyIndices.graphicsFamily.reset();
+        DeviceCoreTestProbe::Device() = Handle<VkDevice>(1);
+        DeviceCoreTestProbe::Families().graphicsFamily.reset();
         Fails([&] { pool.Create(info); });
         CHECK_TRUE(creates == attempts && pool.GetQueueFamilyIndex() == VK_QUEUE_FAMILY_IGNORED, "Invalid inputs must not reach Vulkan!");
-        MyDevice::GetInstance().queueFamilyIndices.graphicsFamily = 3;
+        DeviceCoreTestProbe::Families().graphicsFamily = 3;
     }
     createResult = VK_ERROR_OUT_OF_HOST_MEMORY;
     CommandPoolTestProbe::RetryFramePool();
@@ -163,8 +164,8 @@ void RunCommandPoolTests()
     std::thread releaser([&] { pool->AllocateOrGetCommandBuffer(); pool->Reset(); pool.reset(); }); releaser.join();
     {
         CommandPool savedDevicePool; savedDevicePool.Create(info);
-        MyDevice::GetInstance().vkDevice = VK_NULL_HANDLE;
+        DeviceCoreTestProbe::Device() = VK_NULL_HANDLE;
     }
-    MyDevice::GetInstance().vkDevice = Handle<VkDevice>(1);
+    DeviceCoreTestProbe::Device() = Handle<VkDevice>(1);
     CHECK_TRUE(destroys == 12 && frees == 0 && waits == 0 && livePools.empty(), "Independent pools and sequential handoff must release synchronously!");
 }

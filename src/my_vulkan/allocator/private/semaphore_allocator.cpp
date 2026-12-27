@@ -9,7 +9,7 @@ SemaphoreAllocator::~SemaphoreAllocator()
 auto SemaphoreAllocator::Create()->void
 {
 	CHECK_TRUE(!m_created, "Semaphore allocator is already created!");
-	m_vkDevice = MyDevice::GetInstance().vkDevice;
+	m_vkDevice = MyDevice::GetInstance().GetVkDevice();
 	CHECK_TRUE(m_vkDevice != VK_NULL_HANDLE, "Invalid semaphore allocator device!");
 	m_created = true;
 }

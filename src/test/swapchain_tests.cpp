@@ -1,4 +1,5 @@
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 
 #include <algorithm>
 #include <utility>
@@ -15,21 +16,30 @@ struct SwapchainTestProbe
         glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_NULL);
         device.m_window.Create();
         CHECK_TRUE(device.GetWindow(), "Headless window creation failed!");
-        device.vkDevice = reinterpret_cast<VkDevice>(1);
-        device.vkPhysicalDevice = reinterpret_cast<VkPhysicalDevice>(2);
-        device.vkSurface = reinterpret_cast<VkSurfaceKHR>(3);
-        device.m_vkPresentQueue = reinterpret_cast<VkQueue>(4);
-        device.queueFamilyIndices.graphicsFamily = 1;
-        device.queueFamilyIndices.presentFamily = 2;
+        DeviceCoreTestProbe::Device(device) = reinterpret_cast<VkDevice>(1);
+        DeviceCoreTestProbe::PhysicalDevice(device) = reinterpret_cast<VkPhysicalDevice>(2);
+        DeviceCoreTestProbe::Surface(device) = reinterpret_cast<VkSurfaceKHR>(3);
+        device.m_core.presentQueue = reinterpret_cast<VkQueue>(4);
+        DeviceCoreTestProbe::Families(device).graphicsFamily = 1;
+        DeviceCoreTestProbe::Families(device).presentFamily = 2;
         device._CreateSwapchain();
     }
 
     // Stand in for DeviceContext submitting the graphics wait.
     static void CommitWait(SwapchainImage& image) { image._CommitAcquireWait(); }
 
+    void Destroy()
+    {
+        // The swapchain owns its release dependencies. The injected core handles
+        // have no vk-bootstrap destroy functions and are not owned by this test.
+        DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
+        DeviceCoreTestProbe::Surface(device) = VK_NULL_HANDLE;
+        device.Destroy();
+    }
+
     ~SwapchainTestProbe()
     {
-        if (device.GetWindow()) device.Destroy();
+        if (device.GetWindow()) Destroy();
         glfwInitHint(GLFW_PLATFORM, GLFW_ANY_PLATFORM);
         MyDevice::s_uptrInstance = std::move(previous);
     }
@@ -111,7 +121,7 @@ auto VKAPI_PTR Create(VkDevice device, const VkSwapchainCreateInfoKHR* info,
         info->presentMode == (state->creates == 0 ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_MAILBOX_KHR) &&
         info->clipped == VK_TRUE && info->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR &&
         info->preTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR, "Unexpected surface creation policy!");
-    const auto& families = MyDevice::GetInstance().queueFamilyIndices;
+    const auto& families = MyDevice::GetInstance().GetQueueFamilyIndices();
     if (families.graphicsFamily == families.presentFamily)
     {
         CHECK_TRUE(info->imageSharingMode == VK_SHARING_MODE_EXCLUSIVE, "One queue family needs exclusive sharing!");
@@ -330,7 +340,7 @@ void RunSwapchainTests()
         ExpectFailure([&] { device.GetNextAvailableSwapchainImage(Handle<VkSemaphore>(500)); });
         CHECK_TRUE(native.acquires == acquires, "Acquire must never use a retired or absent swapchain!");
         native.fail = Failure::NoFailure;
-        device.queueFamilyIndices.presentFamily = device.queueFamilyIndices.graphicsFamily;
+        DeviceCoreTestProbe::Families(device).presentFamily = device.GetQueueFamilyIndices().graphicsFamily;
         device.RecreateSwapchain();
         CHECK_TRUE(!native.replaced && !device.NeedRecreateSwapchain(), "Retry reused a retired handle!");
         native.present = VK_ERROR_OUT_OF_DATE_KHR;
@@ -339,7 +349,7 @@ void RunSwapchainTests()
     }
 
     const auto waits = native.waits;
-    device.Destroy();
+    probe.Destroy();
     CHECK_TRUE(!device.GetWindow() && !device.NeedRecreateSwapchain(), "Teardown left stale window or resize state!");
     CHECK_TRUE(native.waits == waits && native.live.empty() && native.views.empty() && native.semaphores.empty() &&
         native.creates == native.destroys && native.semaphoreCreates == native.semaphoreDestroys &&

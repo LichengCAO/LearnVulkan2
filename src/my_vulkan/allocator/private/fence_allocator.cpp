@@ -16,7 +16,7 @@ auto FenceAllocator::_CreateVkFenceWithResult()->std::pair<VkFence, VkResult>
 	VkFenceCreateInfo fenceInfo{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
 	VkFence fence = VK_NULL_HANDLE;
 
-	const VkResult result = vkCreateFence(MyDevice::GetInstance().vkDevice, &fenceInfo, nullptr, &fence);
+	const VkResult result = vkCreateFence(MyDevice::GetInstance().GetVkDevice(), &fenceInfo, nullptr, &fence);
 	if (result != VK_SUCCESS)
 	{
 		return { VK_NULL_HANDLE, result };
@@ -34,7 +34,7 @@ auto FenceAllocator::_CreateVkFenceWithResult()->std::pair<VkFence, VkResult>
 	catch (...)
 	{
 		if (m_vecFenceEntries.size() > index) m_vecFenceEntries.pop_back();
-		vkDestroyFence(MyDevice::GetInstance().vkDevice, fence, nullptr);
+		vkDestroyFence(MyDevice::GetInstance().GetVkDevice(), fence, nullptr);
 		throw;
 	}
 
@@ -82,7 +82,7 @@ auto FenceAllocator::CreateOrGetVkFenceWithResult()->std::pair<VkFence, VkResult
 	VkFence fence = _PopFreeFence();
 	if (fence != VK_NULL_HANDLE)
 	{
-		const VkResult result = vkResetFences(MyDevice::GetInstance().vkDevice, 1, &fence);
+		const VkResult result = vkResetFences(MyDevice::GetInstance().GetVkDevice(), 1, &fence);
 		if (result != VK_SUCCESS)
 		{
 			const uint32_t index = m_mapFenceToIndex.at(fence);
@@ -139,7 +139,7 @@ auto FenceAllocator::FreeVkFence(const VkFence* inFences, size_t inCount)->void
 
 	VK_CHECK(
 		vkResetFences(
-			MyDevice::GetInstance().vkDevice,
+			MyDevice::GetInstance().GetVkDevice(),
 			static_cast<uint32_t>(fencesToReset.size()),
 			fencesToReset.data()),
 		"Failed to reset fences!");
@@ -156,7 +156,7 @@ auto FenceAllocator::Destroy()->void
 	{
 		if (entry.vkFence != VK_NULL_HANDLE)
 		{
-			vkDestroyFence(MyDevice::GetInstance().vkDevice, entry.vkFence, nullptr);
+			vkDestroyFence(MyDevice::GetInstance().GetVkDevice(), entry.vkFence, nullptr);
 		}
 	}
 

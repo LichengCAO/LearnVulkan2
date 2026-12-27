@@ -28,11 +28,11 @@ void MyGUI::Create()
 	ImGui_ImplGlfw_InitForVulkan(myDevice.GetWindow(), true);
 	ImGui_ImplVulkan_InitInfo init_info{};
 	init_info.ApiVersion = VK_API_VERSION_1_3;              // Pass in your value of VkApplicationInfo::apiVersion, otherwise will default to header version.
-	init_info.Instance = myDevice.vkInstance;
-	init_info.PhysicalDevice = myDevice.vkPhysicalDevice;
-	init_info.Device = myDevice.vkDevice;
-	init_info.QueueFamily = myDevice.queueFamilyIndices.graphicsAndComputeFamily.value();
-	init_info.Queue = myDevice.GetQueueByQueueFamilyIndex(myDevice.queueFamilyIndices.graphicsAndComputeFamily.value());
+	init_info.Instance = myDevice.GetVkInstance();
+	init_info.PhysicalDevice = myDevice.GetVkPhysicalDevice();
+	init_info.Device = myDevice.GetVkDevice();
+	init_info.QueueFamily = myDevice.GetQueueFamilyIndices().graphicsAndComputeFamily.value();
+	init_info.Queue = myDevice.GetQueueByQueueFamilyIndex(init_info.QueueFamily);
 	init_info.DescriptorPoolSize = 1000;
 	init_info.PipelineInfoMain.RenderPass = m_vkRenderPass;
 	init_info.PipelineInfoMain.Subpass = 0;

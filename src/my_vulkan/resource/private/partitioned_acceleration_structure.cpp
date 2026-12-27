@@ -71,7 +71,7 @@ void PartitionedTopLevelAccelStruct::Create(const PartitionedTopLevelAccelStruct
     CHECK_TRUE(config.instanceCount && config.partitionCount && config.maxInstancesPerPartition,
         "PTLAS requires positive instance, partition and per-partition capacities!");
     auto& device = MyDevice::GetInstance();
-    CHECK_TRUE(device.m_partitionedAccelerationStructureEnabled && device.vkDevice && device.vkPhysicalDevice &&
+    CHECK_TRUE(device.m_core.partitionedAccelerationStructureEnabled && device.GetVkDevice() && device.GetVkPhysicalDevice() &&
         device.GetMemoryAllocator() && device.GetMemoryAllocator()->IsValid() &&
         vkGetPartitionedAccelerationStructuresBuildSizesNV && vkGetPhysicalDeviceProperties2 &&
         vkGetBufferDeviceAddress && vkCreateBuffer && vkDestroyBuffer && vkGetBufferMemoryRequirements,
@@ -81,14 +81,14 @@ void PartitionedTopLevelAccelStruct::Create(const PartitionedTopLevelAccelStruct
     VkPhysicalDevicePartitionedAccelerationStructurePropertiesNV partitioned{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_PROPERTIES_NV, &allocations};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &partitioned};
-    vkGetPhysicalDeviceProperties2(device.vkPhysicalDevice, &properties);
+    vkGetPhysicalDeviceProperties2(device.GetVkPhysicalDevice(), &properties);
     CHECK_TRUE(config.partitionCount <= partitioned.maxPartitionCount &&
         config.maxInstancesInGlobalPartition <= partitioned.maxPartitionCount - config.partitionCount,
         "PTLAS ordinary partitions plus global instance capacity exceed maxPartitionCount!");
     VkPartitionedAccelerationStructureFlagsNV flags{};
     const auto input = config.MakeInput(flags);
     VkAccelerationStructureBuildSizesInfoKHR native{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-    vkGetPartitionedAccelerationStructuresBuildSizesNV(device.vkDevice, &input, &native);
+    vkGetPartitionedAccelerationStructuresBuildSizesNV(device.GetVkDevice(), &input, &native);
     const auto limit = (std::min)(buffers.maxBufferSize, allocations.maxMemoryAllocationSize);
     CHECK_TRUE(native.accelerationStructureSize && native.accelerationStructureSize <= limit &&
         native.buildScratchSize <= limit && Layout::OperationBufferSize <= limit,

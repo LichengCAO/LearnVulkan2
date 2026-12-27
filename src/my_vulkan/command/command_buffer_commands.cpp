@@ -489,10 +489,10 @@ void CommandBuffer::_AppendClusterCommand(const VulkanDetail::ClusterCommandStat
         (inCountAddress % AccelStructGpuLayout::CountSize == 0 && AccelStructGpuLayout::CountSize <= maximum - inCountAddress),
         "Cluster GPU count address range overflows or is misaligned!");
     const auto& device = MyDevice::GetInstance();
-    CHECK_TRUE(device.m_clusterAccelerationStructureEnabled && vkCmdBuildClusterAccelerationStructureIndirectNV != nullptr,
+    CHECK_TRUE(device.m_core.clusterAccelerationStructureEnabled && vkCmdBuildClusterAccelerationStructureIndirectNV != nullptr,
         "Cluster acceleration structure commands are unavailable!");
     CHECK_TRUE(target.operation != VulkanDetail::ClusterTemplateIndicesOperation ||
-        device.m_clusterAccelerationStructureRevision >= VulkanDetail::ClusterTemplateIndicesMinRevision,
+        device.m_core.clusterAccelerationStructureRevision >= VulkanDetail::ClusterTemplateIndicesMinRevision,
         "Cluster template index queries require NV cluster acceleration structure revision 3 or newer!");
     const auto inCapacity = target.capacity;
     CHECK_TRUE(inCapacity != 0, "Cluster build target is not created!");

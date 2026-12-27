@@ -4,6 +4,7 @@
 #include "my_vulkan/pipeline/ray_tracing_shader_program.h"
 #include "my_vulkan/resource/private/buffer_storage.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "clas_buffer_test_fixture.h"
 #include <atomic>
 #include <type_traits>
@@ -18,7 +19,7 @@ struct BufferAllocationTestProbe
 {
     static auto SwapRtProperties(VkPhysicalDeviceRayTracingPipelinePropertiesKHR properties)
         -> VkPhysicalDeviceRayTracingPipelinePropertiesKHR
-    { return std::exchange(MyDevice::GetInstance().m_cachedRayTracingProperties, properties); }
+    { return std::exchange(MyDevice::GetInstance().m_core.rayTracingProperties, properties); }
     static auto Groups() -> RayTracingShaderGroupSet
     {
         RayTracingShaderGroupSet groups;
@@ -372,11 +373,11 @@ struct Hooks final
     {
         state.memoryLayout = memoryLayout;
         auto& owner = MyDevice::GetInstance();
-        device = owner.vkDevice; instance = owner.vkInstance; physicalDevice = owner.vkPhysicalDevice;
+        device = owner.GetVkDevice(); instance = owner.GetVkInstance(); physicalDevice = owner.GetVkPhysicalDevice();
         allocator = BufferAllocationTestProbe::TakeAllocator();
-        owner.vkDevice = state.expectedDevice;
-        owner.vkInstance = Handle<VkInstance>(2);
-        owner.vkPhysicalDevice = Handle<VkPhysicalDevice>(3);
+        DeviceCoreTestProbe::Device(owner) = state.expectedDevice;
+        DeviceCoreTestProbe::Instance(owner) = Handle<VkInstance>(2);
+        DeviceCoreTestProbe::PhysicalDevice(owner) = Handle<VkPhysicalDevice>(3);
         active = &state;
 #define INSTALL(name, impl) name = impl;
         BUFFER_HOOKS(INSTALL)
@@ -389,7 +390,7 @@ struct Hooks final
         const bool clean = state.accelerationStructures.empty() && state.buffers.empty() && state.views.empty() && state.images.empty() && state.imageViews.empty() && state.memories.empty() && !state.badOrder && state.waits == 0;
         auto& owner = MyDevice::GetInstance();
         BufferAllocationTestProbe::PutAllocator(std::move(allocator));
-        owner.vkDevice = device; owner.vkInstance = instance; owner.vkPhysicalDevice = physicalDevice;
+        DeviceCoreTestProbe::Device(owner) = device; DeviceCoreTestProbe::Instance(owner) = instance; DeviceCoreTestProbe::PhysicalDevice(owner) = physicalDevice;
 #define RESTORE(name, impl) name = old_##name;
         BUFFER_HOOKS(RESTORE)
 #undef RESTORE
@@ -503,9 +504,9 @@ void TestLifecycleAndMove()
         CHECK_TRUE(moved.GetDeviceAddress() != 0 && moved.GetDescriptorBufferInfo().range == 256,
             "Moved Buffer queries must retain allocation information!");
         // Release must use saved dependencies even if the singleton's native device changes.
-        MyDevice::GetInstance().vkDevice = Handle<VkDevice>(9);
+        DeviceCoreTestProbe::Device() = Handle<VkDevice>(9);
     }
-    MyDevice::GetInstance().vkDevice = hooks.state.expectedDevice;
+    DeviceCoreTestProbe::Device() = hooks.state.expectedDevice;
     CHECK_TRUE(hooks.state.destroys == 1 && hooks.state.unmaps == 1 && BufferAllocationTestProbe::AllocationCount() == 0,
         "Final release must unmap and free the sole VMA allocation exactly once!");
     hooks.state.requireUnmappedOnDestroy = false;
@@ -534,10 +535,10 @@ void TestValidationAndFailureRetry()
     auto allocator = BufferAllocationTestProbe::TakeAllocator();
     ExpectFailure([&] { buffer.Create(HostInfo()); });
     BufferAllocationTestProbe::PutAllocator(std::move(allocator));
-    MyDevice::GetInstance().vkDevice = VK_NULL_HANDLE;
+    DeviceCoreTestProbe::Device() = VK_NULL_HANDLE;
     ExpectFailure([&] { buffer.Create(HostInfo()); });
     ExpectFailure([] { auto rejected = BufferAllocationTestProbe::CreateAllocator(); });
-    MyDevice::GetInstance().vkDevice = hooks.state.expectedDevice;
+    DeviceCoreTestProbe::Device() = hooks.state.expectedDevice;
     CHECK_TRUE(hooks.state.creates == 0, "Invalid inputs/dependencies must fail before Vulkan creation!");
     for (auto flag : { &hooks.state.failCreate, &hooks.state.failAllocate, &hooks.state.failBind })
     {
@@ -641,7 +642,7 @@ void TestViews()
     ExpectFailure([&] { moved.Create(HostInfo()); });
     CHECK_TRUE(moved.View(info) == view && hooks.state.creates == creates,
         "Duplicate Buffer creation must retain borrowed cached view pointers!");
-    MyDevice::GetInstance().vkDevice = Handle<VkDevice>(9);
+    DeviceCoreTestProbe::Device() = Handle<VkDevice>(9);
     CHECK_TRUE(moved.GetDeviceAddress() != 0, "Device address must use stable creating dependencies!");
     // Buffer and views are released before Hooks restores the original singleton.
 }
@@ -711,8 +712,8 @@ void TestImageValidationAndRollback()
     auto allocator = BufferAllocationTestProbe::TakeAllocator();
     ExpectFailure([&] { image.Create(ImageInfo()); });
     BufferAllocationTestProbe::PutAllocator(std::move(allocator));
-    MyDevice::GetInstance().vkDevice = VK_NULL_HANDLE; ExpectFailure([&] { image.Create(ImageInfo()); });
-    MyDevice::GetInstance().vkDevice = hooks.state.expectedDevice;
+    DeviceCoreTestProbe::Device() = VK_NULL_HANDLE; ExpectFailure([&] { image.Create(ImageInfo()); });
+    DeviceCoreTestProbe::Device() = hooks.state.expectedDevice;
     CHECK_TRUE(hooks.state.imageCreates == 0, "Invalid Image inputs must reject before native calls!");
     for (auto flag : {&hooks.state.failImage, &hooks.state.failAllocate, &hooks.state.failBind})
     {
@@ -759,9 +760,9 @@ void TestImageViewsAndOwners()
         Image rebuilt; rebuilt.Create(ImageInfo()); CHECK_TRUE(rebuilt.GetVkImage() != retained.GetVkImage());
     }
     CHECK_TRUE(hooks.state.imageDestroys == 1 && BufferAllocationTestProbe::AllocationCount() == 1);
-    MyDevice::GetInstance().vkDevice = Handle<VkDevice>(9);
+    DeviceCoreTestProbe::Device() = Handle<VkDevice>(9);
     retained.Reset(); CHECK_TRUE(hooks.state.imageDestroys == 2 && BufferAllocationTestProbe::AllocationCount() == 0);
-    MyDevice::GetInstance().vkDevice = hooks.state.expectedDevice;
+    DeviceCoreTestProbe::Device() = hooks.state.expectedDevice;
     {
         Image one; auto info = ImageInfo(); info.CustomizeSize1D(16); info.CustomizeArrayLayers(1); one.Create(info);
         CHECK_TRUE(one.View().GetImageViewInformation().type == VK_IMAGE_VIEW_TYPE_1D);
@@ -894,9 +895,9 @@ void RunBufferAllocationTests()
                 BufferAllocationTestProbe::AllocationCount() == 0, "Failed TLAS creation must stay empty and retryable!");
         };
         auto& device = MyDevice::GetInstance();
-        device.vkDevice = VK_NULL_HANDLE; ExpectFailure([&] { tlas.Create(info); }); device.vkDevice = hooks.state.expectedDevice;
-        const auto physical = device.vkPhysicalDevice;
-        device.vkPhysicalDevice = VK_NULL_HANDLE; ExpectFailure([&] { tlas.Create(info); }); device.vkPhysicalDevice = physical;
+        DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE; ExpectFailure([&] { tlas.Create(info); }); DeviceCoreTestProbe::Device(device) = hooks.state.expectedDevice;
+        const auto physical = device.GetVkPhysicalDevice();
+        DeviceCoreTestProbe::PhysicalDevice(device) = VK_NULL_HANDLE; ExpectFailure([&] { tlas.Create(info); }); DeviceCoreTestProbe::PhysicalDevice(device) = physical;
         auto allocator = BufferAllocationTestProbe::TakeAllocator(); ExpectFailure([&] { tlas.Create(info); });
         BufferAllocationTestProbe::PutAllocator(std::move(allocator));
 #define TLAS_MISSING(name) { const auto saved = name; name = nullptr; ExpectFailure([&] { tlas.Create(info); }); name = saved; empty(); }
@@ -942,7 +943,7 @@ void RunBufferAllocationTests()
         vkGetPhysicalDeviceFormatProperties = nullptr; vkGetAccelerationStructureDeviceAddressKHR = nullptr;
         tlas.Create(info); CHECK_TRUE(tlas.IsValid() && hooks.state.asFormats == 0 && hooks.state.asAddresses == 0);
         vkGetPhysicalDeviceFormatProperties = formats; vkGetAccelerationStructureDeviceAddressKHR = address;
-        device.vkDevice = Handle<VkDevice>(9);
+        DeviceCoreTestProbe::Device(device) = Handle<VkDevice>(9);
     }
     {
         Hooks hooks;
@@ -965,9 +966,9 @@ void RunBufferAllocationTests()
             auto allocator = BufferAllocationTestProbe::TakeAllocator(); ExpectFailure([&] { table.Create(info); });
             BufferAllocationTestProbe::PutAllocator(std::move(allocator));
             auto& device = MyDevice::GetInstance();
-            device.vkDevice = VK_NULL_HANDLE; ExpectFailure([&] { table.Create(info); }); device.vkDevice = hooks.state.expectedDevice;
-            const auto physical = device.vkPhysicalDevice;
-            device.vkPhysicalDevice = VK_NULL_HANDLE; ExpectFailure([&] { table.Create(info); }); device.vkPhysicalDevice = physical;
+            DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE; ExpectFailure([&] { table.Create(info); }); DeviceCoreTestProbe::Device(device) = hooks.state.expectedDevice;
+            const auto physical = device.GetVkPhysicalDevice();
+            DeviceCoreTestProbe::PhysicalDevice(device) = VK_NULL_HANDLE; ExpectFailure([&] { table.Create(info); }); DeviceCoreTestProbe::PhysicalDevice(device) = physical;
             for (auto member : {&VkPhysicalDeviceRayTracingPipelinePropertiesKHR::shaderGroupHandleSize,
                 &VkPhysicalDeviceRayTracingPipelinePropertiesKHR::shaderGroupHandleAlignment,
                 &VkPhysicalDeviceRayTracingPipelinePropertiesKHR::shaderGroupBaseAlignment,
@@ -1089,9 +1090,9 @@ void RunBufferAllocationTests()
         std::thread creator([&] { try { tlas->Create(tlasInfo); } catch (...) { failures.push_back(std::current_exception()); } }); creator.join();
         if (!failures.empty()) std::rethrow_exception(failures.front());
         auto copy = tlas; tlas = nullptr; CHECK_TRUE(hooks.state.asDestroys == 64);
-        MyDevice::GetInstance().vkDevice = Handle<VkDevice>(9);
+        DeviceCoreTestProbe::Device() = Handle<VkDevice>(9);
         std::thread releaser([value = std::move(copy)]() mutable { value = nullptr; }); releaser.join();
-        MyDevice::GetInstance().vkDevice = hooks.state.expectedDevice;
+        DeviceCoreTestProbe::Device() = hooks.state.expectedDevice;
         CHECK_TRUE(hooks.state.asDestroys == 65 && hooks.state.accelerationStructures.empty() &&
             hooks.state.buffers.empty() && BufferAllocationTestProbe::AllocationCount() == 0);
     }
@@ -1142,9 +1143,9 @@ void RunBufferAllocationTests()
         ExpectFailure([&] { blas.Create(info); });
         BufferAllocationTestProbe::PutAllocator(std::move(allocator));
         auto& device = MyDevice::GetInstance();
-        device.vkDevice = VK_NULL_HANDLE; ExpectFailure([&] { blas.Create(info); }); device.vkDevice = hooks.state.expectedDevice;
-        const auto physical = device.vkPhysicalDevice;
-        device.vkPhysicalDevice = VK_NULL_HANDLE; ExpectFailure([&] { blas.Create(info); }); device.vkPhysicalDevice = physical;
+        DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE; ExpectFailure([&] { blas.Create(info); }); DeviceCoreTestProbe::Device(device) = hooks.state.expectedDevice;
+        const auto physical = device.GetVkPhysicalDevice();
+        DeviceCoreTestProbe::PhysicalDevice(device) = VK_NULL_HANDLE; ExpectFailure([&] { blas.Create(info); }); DeviceCoreTestProbe::PhysicalDevice(device) = physical;
 #define MISSING_AS_ENTRY(name) { const auto saved = name; name = nullptr; ExpectFailure([&] { blas.Create(info); }); name = saved; }
         MISSING_AS_ENTRY(vkGetPhysicalDeviceProperties2)
         MISSING_AS_ENTRY(vkGetPhysicalDeviceFormatProperties)
@@ -1202,8 +1203,8 @@ void RunBufferAllocationTests()
         auto blas = MakeIntrusive<BottomLevelAccelStruct>(); blas->Create(info);
         auto copy = blas; blas = nullptr;
         CHECK_TRUE(hooks.state.asDestroys == 0 && BufferAllocationTestProbe::AllocationCount() == 1);
-        MyDevice::GetInstance().vkDevice = Handle<VkDevice>(9); copy = nullptr;
-        MyDevice::GetInstance().vkDevice = hooks.state.expectedDevice;
+        DeviceCoreTestProbe::Device() = Handle<VkDevice>(9); copy = nullptr;
+        DeviceCoreTestProbe::Device() = hooks.state.expectedDevice;
         CHECK_TRUE(hooks.state.asDestroys == 1 && hooks.state.destroys == 1 && BufferAllocationTestProbe::AllocationCount() == 0,
             "Final strong release must synchronously destroy AS before Buffer and allocation using saved Device!");
     }

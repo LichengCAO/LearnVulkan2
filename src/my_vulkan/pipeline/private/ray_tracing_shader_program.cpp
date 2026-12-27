@@ -76,7 +76,7 @@ void ShaderBindingTable::Create(const ShaderBindingTableCreateInfo& inCreateInfo
 	    "Shader binding table needs at least one ray generation record!");
 	{
 		auto& device = MyDevice::GetInstance();
-		CHECK_TRUE(device.vkDevice != VK_NULL_HANDLE && device.vkPhysicalDevice != VK_NULL_HANDLE &&
+		CHECK_TRUE(device.GetVkDevice() != VK_NULL_HANDLE && device.GetVkPhysicalDevice() != VK_NULL_HANDLE &&
 		    device.GetMemoryAllocator() && device.GetMemoryAllocator()->IsValid() && vkGetBufferDeviceAddress,
 		    "Shader binding table requires initialized Device dependencies!");
 		VkPhysicalDeviceRayTracingPipelinePropertiesKHR properties{};
@@ -213,7 +213,7 @@ void RayTracingShaderProgram::_Create(const RayTracingShaderProgramCreateInfo& i
 	CHECK_TRUE(vkCreateRayTracingPipelinesKHR && vkGetRayTracingShaderGroupHandlesKHR,
 	    "Ray tracing pipeline extension is unavailable!");
 	const auto& finalized = *inCreateInfo.m_finalized;
-	CHECK_TRUE(!finalized.allowClusterAccelerationStructure || device.m_clusterAccelerationStructureEnabled,
+	CHECK_TRUE(!finalized.allowClusterAccelerationStructure || device.m_core.clusterAccelerationStructureEnabled,
 	    "CLAS ray tracing pipelines require the enabled clusterAccelerationStructure feature!");
 	device.GetPhysicalDeviceRayTracingProperties(rayTracingProperties);
 	CHECK_TRUE(finalized.recursionDepth <= rayTracingProperties.maxRayRecursionDepth,
@@ -263,7 +263,7 @@ void RayTracingShaderProgram::_Create(const RayTracingShaderProgramCreateInfo& i
 
 	VK_CHECK(
 		vkGetRayTracingShaderGroupHandlesKHR(
-			device.vkDevice,
+			device.GetVkDevice(),
 			m_vkPipeline,
 			0,
 			groupCount,

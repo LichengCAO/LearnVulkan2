@@ -91,7 +91,7 @@ DeviceContext::~DeviceContext() noexcept
 	{
 		for (VkSemaphore semaphore : semaphores)
 		{
-			vkDestroySemaphore(MyDevice::GetInstance().vkDevice, semaphore, nullptr);
+			vkDestroySemaphore(MyDevice::GetInstance().GetVkDevice(), semaphore, nullptr);
 		}
 	}
 }
@@ -140,7 +140,7 @@ auto DeviceContext::GetNextAvailableSwapchainImage() -> SwapchainImage*
 	{
 		VkSemaphore semaphore = VK_NULL_HANDLE;
 		VkSemaphoreCreateInfo createInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-		VK_CHECK(vkCreateSemaphore(MyDevice::GetInstance().vkDevice, &createInfo, nullptr, &semaphore),
+		VK_CHECK(vkCreateSemaphore(MyDevice::GetInstance().GetVkDevice(), &createInfo, nullptr, &semaphore),
 			"Failed to create swapchain acquire semaphore!");
 		try
 		{
@@ -148,7 +148,7 @@ auto DeviceContext::GetNextAvailableSwapchainImage() -> SwapchainImage*
 		}
 		catch (...)
 		{
-			vkDestroySemaphore(MyDevice::GetInstance().vkDevice, semaphore, nullptr);
+			vkDestroySemaphore(MyDevice::GetInstance().GetVkDevice(), semaphore, nullptr);
 			throw;
 		}
 	}

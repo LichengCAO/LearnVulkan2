@@ -1,5 +1,6 @@
 #include "common.h"
 #include "my_vulkan/device.h"
+#include "device_core_test_probe.h"
 #include "my_vulkan/allocator/private/render_target_cache.h"
 #include "my_vulkan/command/command_buffer.h"
 #include "my_vulkan/pipeline/framebuffer_desc.h"
@@ -28,7 +29,7 @@ struct ResourceLifetimeTestProbe
     {
         CHECK_TRUE(!inImage.IsValid(), "Image fixture must start with an empty owner!");
         auto storage = std::make_unique<VulkanDetail::ImageStorage>();
-        storage->device = MyDevice::GetInstance().vkDevice;
+        storage->device = MyDevice::GetInstance().GetVkDevice();
         storage->image = Handle<VkImage>(handle);
         storage->ownsNative = true;
         inImage.m_resource = MakeIntrusive<VulkanDetail::ImageResource>(std::move(storage));
@@ -191,7 +192,7 @@ struct NativeEnvironment
     PFN_vkCmdBeginRenderPass previousBegin = vkCmdBeginRenderPass;
     PFN_vkCmdEndRenderPass previousEnd = vkCmdEndRenderPass;
     std::unique_ptr<VulkanDetail::RenderTargetCache> previousAllocator;
-    VkDevice previousDevice = MyDevice::GetInstance().vkDevice;
+    VkDevice previousDevice = MyDevice::GetInstance().GetVkDevice();
     NativeEnvironment()
     {
         nativeState = &state;
@@ -200,7 +201,7 @@ struct NativeEnvironment
         vkCreateRenderPass = CreatePass; vkDestroyRenderPass = DestroyPass;
         vkCreateFramebuffer = CreateFramebuffer; vkDestroyFramebuffer = DestroyFramebuffer;
         vkCmdBeginRenderPass = BeginPass; vkCmdEndRenderPass = EndPass;
-        MyDevice::GetInstance().vkDevice = ResourceLifetimeTestProbe::Handle<VkDevice>(1);
+        DeviceCoreTestProbe::Device() = ResourceLifetimeTestProbe::Handle<VkDevice>(1);
         auto allocator = std::make_unique<VulkanDetail::RenderTargetCache>();
         allocator->Create(ResourceLifetimeTestProbe::Handle<VkDevice>(1));
         previousAllocator = ResourceLifetimeTestProbe::ExchangeAllocator(std::move(allocator));
@@ -209,7 +210,7 @@ struct NativeEnvironment
     {
         auto allocator = ResourceLifetimeTestProbe::ExchangeAllocator(std::move(previousAllocator));
         allocator.reset();
-        MyDevice::GetInstance().vkDevice = previousDevice;
+        DeviceCoreTestProbe::Device() = previousDevice;
         vkCreateImage = previousImage; vkDestroyImage = previousDestroyImage;
         vkCreateImageView = previousView; vkDestroyImageView = previousDestroyView;
         vkCreateRenderPass = previousPass; vkDestroyRenderPass = previousDestroyPass;
@@ -476,10 +477,10 @@ void TestFramebufferCreationDependencies()
     info.CustomizeSize(16, 16);
     ExpectFailure([&] { (void)device.GetOrCreateFramebuffer(pass, info); });
     pass.Finalize();
-    const auto nativeDevice = device.vkDevice;
-    device.vkDevice = VK_NULL_HANDLE;
+    const auto nativeDevice = device.GetVkDevice();
+    DeviceCoreTestProbe::Device(device) = VK_NULL_HANDLE;
     ExpectFailure([&] { (void)device.GetOrCreateFramebuffer(pass, info); });
-    device.vkDevice = nativeDevice;
+    DeviceCoreTestProbe::Device(device) = nativeDevice;
     auto cache = ResourceLifetimeTestProbe::ExchangeAllocator({});
     ExpectFailure([&] { (void)device.GetOrCreateFramebuffer(pass, info); });
     ResourceLifetimeTestProbe::ExchangeAllocator(std::make_unique<VulkanDetail::RenderTargetCache>());

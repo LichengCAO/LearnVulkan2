@@ -52,24 +52,25 @@ void MyDevice::SwapchainOwner::Replace(const MyDevice& device)
 {
 	needRecreate = true;
 	VkSurfaceCapabilitiesKHR capabilities{};
-	VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.vkPhysicalDevice, device.vkSurface, &capabilities),
+	VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device.GetVkPhysicalDevice(), device.GetVkSurface(), &capabilities),
 		"Failed to query surface capabilities!");
 	CHECK_TRUE(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
 		"Swapchain images must support color attachments!");
 	CHECK_TRUE(capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
 		"Surface must support opaque composite alpha!");
 	const auto formats = Enumerate<VkSurfaceFormatKHR>(
-		vkGetPhysicalDeviceSurfaceFormatsKHR, device.vkPhysicalDevice, device.vkSurface);
+		vkGetPhysicalDeviceSurfaceFormatsKHR, device.GetVkPhysicalDevice(), device.GetVkSurface());
 	const auto preferred = std::find_if(formats.begin(), formats.end(), [](VkSurfaceFormatKHR candidate) -> bool {
 		return candidate.format == VK_FORMAT_B8G8R8A8_SRGB && candidate.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 	});
 	const auto surfaceFormat = preferred != formats.end() ? *preferred : formats.front();
 	const auto modes = Enumerate<VkPresentModeKHR>(
-		vkGetPhysicalDeviceSurfacePresentModesKHR, device.vkPhysicalDevice, device.vkSurface);
-	const uint32_t families[] = { device.queueFamilyIndices.graphicsFamily.value(), device.queueFamilyIndices.presentFamily.value() };
+		vkGetPhysicalDeviceSurfacePresentModesKHR, device.GetVkPhysicalDevice(), device.GetVkSurface());
+	const auto& indices = device.GetQueueFamilyIndices();
+	const uint32_t families[] = { indices.graphicsFamily.value(), indices.presentFamily.value() };
 
 	VkSwapchainCreateInfoKHR info{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
-	info.surface = device.vkSurface;
+	info.surface = device.GetVkSurface();
 	info.minImageCount = capabilities.minImageCount + 1;
 	if (capabilities.maxImageCount != 0)
 		info.minImageCount = std::min(info.minImageCount, capabilities.maxImageCount);
@@ -107,16 +108,16 @@ void MyDevice::SwapchainOwner::Replace(const MyDevice& device)
 	Reset();
 	needRecreate = true;
 	SwapchainOwner next;
-	next.generation = CreateGeneration(device.vkDevice, info);
+	next.generation = CreateGeneration(device.GetVkDevice(), info);
 	next.extent = info.imageExtent;
 	next.format = info.imageFormat;
-	const auto handles = Enumerate<VkImage>(vkGetSwapchainImagesKHR, device.vkDevice, next.generation->GetHandle());
+	const auto handles = Enumerate<VkImage>(vkGetSwapchainImagesKHR, device.GetVkDevice(), next.generation->GetHandle());
 	next.images.reserve(handles.size());
 	for (const VkImage handle : handles)
 	{
 		auto image = std::unique_ptr<SwapchainImage>(new SwapchainImage(static_cast<uint32_t>(next.images.size())));
 		image->_ImportSwapchain(handle, info.imageUsage, next.format, next.extent, next.generation);
-		image->_CreateRenderFinishedSemaphore(device.vkDevice);
+		image->_CreateRenderFinishedSemaphore(device.GetVkDevice());
 		next.images.push_back(std::move(image));
 	}
 	*this = std::move(next);
@@ -171,8 +172,9 @@ void MyDevice::SwapchainOwner::Present(const MyDevice& device, const SwapchainIm
 
 	VkResult result;
 	{
-		auto queueLock = device._AcquireQueueHostLock(device.m_vkPresentQueue);
-		result = vkQueuePresentKHR(device.m_vkPresentQueue, &info);
+		const auto queue = device.m_core.presentQueue;
+		auto queueLock = device._AcquireQueueHostLock(queue);
+		result = vkQueuePresentKHR(queue, &info);
 	}
 	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
 		needRecreate = true;

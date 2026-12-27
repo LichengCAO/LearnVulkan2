@@ -79,7 +79,7 @@ namespace
 
     void CheckQueryDependencies(const MyDevice& inDevice, bool inFeatureEnabled)
     {
-        CHECK_TRUE(inFeatureEnabled && inDevice.vkDevice && vkGetClusterAccelerationStructureBuildSizesNV,
+        CHECK_TRUE(inFeatureEnabled && inDevice.GetVkDevice() && vkGetClusterAccelerationStructureBuildSizesNV,
             "Cluster size queries require an initialized Device with the NV feature and size entrypoint!");
     }
 
@@ -177,7 +177,7 @@ namespace
         -> VkAccelerationStructureBuildSizesInfoKHR
     {
         VkAccelerationStructureBuildSizesInfoKHR sizes{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
-        vkGetClusterAccelerationStructureBuildSizesNV(device.vkDevice, &input, &sizes);
+        vkGetClusterAccelerationStructureBuildSizesNV(device.GetVkDevice(), &input, &sizes);
         sizes.pNext = nullptr;
         return sizes;
     }
@@ -390,10 +390,10 @@ auto VulkanDetail::ClusterSizeQuery::Get(const ClusterLevelAccelStructBuildLimit
     CHECK_TRUE(count, "Cluster maximum task count must be positive!");
     CheckTriangleLimits(limits);
     auto& device = MyDevice::GetInstance();
-    CheckQueryDependencies(device, device.m_clusterAccelerationStructureEnabled);
-    const auto properties = QueryProperties(device.vkPhysicalDevice);
+    CheckQueryDependencies(device, device.m_core.clusterAccelerationStructureEnabled);
+    const auto properties = QueryProperties(device.GetVkPhysicalDevice());
     CHECK_TRUE(properties.cluster.maxClusterGeometryIndex > 0, "Device must support cluster geometry index zero!");
-    CheckTriangleDeviceLimits(limits, properties.cluster, device.vkPhysicalDevice);
+    CheckTriangleDeviceLimits(limits, properties.cluster, device.GetVkPhysicalDevice());
     VkClusterAccelerationStructureInputInfoNV input{ VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV };
     input.maxAccelerationStructureCount = count;
     input.opType = operation;
@@ -466,7 +466,7 @@ void ClusterLevelAccelStructInstantiateBuildInfo::CommitToDeviceInline(
     const auto bytes = VkDeviceSize{inInfos.size()} * InstanceTaskLayout.recordStride;
     CHECK_TRUE(inOffset % InstanceTaskLayout.addressAlignment == 0, "Instantiate task offset is misaligned!");
     CheckUploadBuffer(inDstBuffer, inOffset, bytes);
-    const auto templateAlignment = QueryProperties(MyDevice::GetInstance().vkPhysicalDevice).cluster.clusterTemplateByteAlignment;
+    const auto templateAlignment = QueryProperties(MyDevice::GetInstance().GetVkPhysicalDevice()).cluster.clusterTemplateByteAlignment;
     CHECK_TRUE(std::has_single_bit(templateAlignment), "Invalid template alignment!");
     std::vector<InstanceTask> tasks;
     tasks.reserve(inInfos.size());
@@ -506,8 +506,8 @@ auto VulkanDetail::ClusterSizeQuery::Get(const ClusterBottomLevelAccelStructBuil
     CHECK_TRUE(count && limits.maxClusterCountPerAccelerationStructure && limits.maxTotalClusterCount,
         "All Cluster BLAS batch capacities must be nonzero!");
     auto& device = MyDevice::GetInstance();
-    CheckQueryDependencies(device, device.m_clusterAccelerationStructureEnabled);
-    const auto properties = QueryProperties(device.vkPhysicalDevice);
+    CheckQueryDependencies(device, device.m_core.clusterAccelerationStructureEnabled);
+    const auto properties = QueryProperties(device.GetVkPhysicalDevice());
     VkClusterAccelerationStructureInputInfoNV input{ VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV };
     input.maxAccelerationStructureCount = count;
     input.opType = VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV;
@@ -543,7 +543,7 @@ auto VulkanDetail::ClusterSizeQuery::GetMoveScratchRequirements(const ClusterAcc
     CHECK_TRUE(count, "Cluster maximum task count must be positive!");
     CheckMoveLimits(limits);
     const auto& device = MyDevice::GetInstance();
-    CheckQueryDependencies(device, device.m_clusterAccelerationStructureEnabled);
+    CheckQueryDependencies(device, device.m_core.clusterAccelerationStructureEnabled);
     VkClusterAccelerationStructureInputInfoNV input{ VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV };
     input.maxAccelerationStructureCount = count;
     input.opType = Move;
@@ -552,7 +552,7 @@ auto VulkanDetail::ClusterSizeQuery::GetMoveScratchRequirements(const ClusterAcc
     const auto sizes = QueryNativeSizes(device, input);
     // Drivers may report MOVE scratch in updateScratchSize even for a no-overlap copy.
     const auto scratchSize = (std::max)(sizes.buildScratchSize, sizes.updateScratchSize);
-    const auto properties = QueryProperties(device.vkPhysicalDevice);
+    const auto properties = QueryProperties(device.GetVkPhysicalDevice());
     CHECK_TRUE(scratchSize <= properties.maxBufferAllocation,
         "Cluster MOVE scratch exceeds Device allocation limits!");
     return { scratchSize, properties.GetScratchAlignment() };
@@ -565,11 +565,11 @@ auto VulkanDetail::ClusterSizeQuery::GetTemplateIndicesSizes(const ClusterLevelA
     CHECK_TRUE(count, "Cluster maximum task count must be positive!");
     CheckTriangleLimits(limits);
     const auto& device = MyDevice::GetInstance();
-    CheckQueryDependencies(device, device.m_clusterAccelerationStructureEnabled);
-    CHECK_TRUE(device.m_clusterAccelerationStructureRevision >= ClusterTemplateIndicesMinRevision,
+    CheckQueryDependencies(device, device.m_core.clusterAccelerationStructureEnabled);
+    CHECK_TRUE(device.m_core.clusterAccelerationStructureRevision >= ClusterTemplateIndicesMinRevision,
         "Cluster template index queries require NV cluster acceleration structure revision 3 or newer!");
-    const auto properties = QueryProperties(device.vkPhysicalDevice);
-    CheckTriangleDeviceLimits(limits, properties.cluster, device.vkPhysicalDevice);
+    const auto properties = QueryProperties(device.GetVkPhysicalDevice());
+    CheckTriangleDeviceLimits(limits, properties.cluster, device.GetVkPhysicalDevice());
     VkClusterAccelerationStructureInputInfoNV input{ VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV };
     input.maxAccelerationStructureCount = count;
     input.opType = QueryTemplateIndices;
@@ -582,8 +582,8 @@ auto VulkanDetail::ClusterSizeQuery::GetMoveDestinationAlignment(VkClusterAccele
 {
     const auto property = MoveAlignmentProperty(type);
     const auto& device = MyDevice::GetInstance();
-    CheckQueryDependencies(device, device.m_clusterAccelerationStructureEnabled);
-    const auto properties = QueryProperties(device.vkPhysicalDevice);
+    CheckQueryDependencies(device, device.m_core.clusterAccelerationStructureEnabled);
+    const auto properties = QueryProperties(device.GetVkPhysicalDevice());
     const auto alignment = properties.cluster.*property;
     CHECK_TRUE(std::has_single_bit(alignment), "Device returned an invalid cluster move destination alignment!");
     return alignment;
@@ -603,8 +603,8 @@ void VulkanDetail::ClusterCommandState::Select(const ClusterBottomLevelAccelStru
 auto VulkanDetail::ClusterSizeQuery::GetScratchAlignment() -> VkDeviceSize
 {
     const auto& device = MyDevice::GetInstance();
-    CheckQueryDependencies(device, device.m_clusterAccelerationStructureEnabled);
-    return QueryProperties(device.vkPhysicalDevice).GetScratchAlignment();
+    CheckQueryDependencies(device, device.m_core.clusterAccelerationStructureEnabled);
+    return QueryProperties(device.GetVkPhysicalDevice()).GetScratchAlignment();
 }
 
 void ComputeClusterAccelStructSizesCommandInput::SetBottomLevelAccelStructTarget(

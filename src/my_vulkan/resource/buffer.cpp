@@ -54,9 +54,9 @@ void Buffer::Create(const BufferCreateInfo& inCreateInfo)
 		(*inCreateInfo.m_optAlignment & (*inCreateInfo.m_optAlignment - 1)) == 0, "Invalid buffer alignment!");
 	auto& device = MyDevice::GetInstance();
 	auto* allocator = device.GetMemoryAllocator();
-	CHECK_TRUE(device.vkDevice != VK_NULL_HANDLE && allocator && allocator->IsValid(), "Buffer requires an initialized Device and allocator!");
+	CHECK_TRUE(device.GetVkDevice() != VK_NULL_HANDLE && allocator && allocator->IsValid(), "Buffer requires an initialized Device and allocator!");
 	auto storage = std::make_unique<VulkanDetail::BufferStorage>();
-	storage->device = device.vkDevice;
+	storage->device = device.GetVkDevice();
 	Information bufferToFill{};
 	VkBufferCreateInfo bufferInfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 	bufferInfo.size = inCreateInfo.m_bufferSize;
