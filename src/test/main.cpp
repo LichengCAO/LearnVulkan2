@@ -1,4 +1,5 @@
 #include "common.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -734,6 +735,124 @@ namespace
 			"Storage-to-sampled barrier must preserve the precise shader scopes and layout transition!");
 	}
 
+	void AddSampledMipPasses(RenderGraph& graph, uint32_t levelCount, bool addSecondReader)
+	{
+		RenderGraph::ImageInfo image;
+		image.CustomizeMipLevels(2);
+		image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+		graph.AddImage("color", image);
+
+		const RenderGraph::ImageSubresourceRange mip1(1, 0);
+		RenderGraph::GraphicsPassInfo writer;
+		writer.AddStorageImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, mip1);
+		graph.AddPass("write", writer);
+
+		auto sampledRange = mip1;
+		sampledRange.levelCount = levelCount;
+		RenderGraph::GraphicsPassInfo reader;
+		reader.SetNeverCull();
+		reader.AddSampledImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, sampledRange);
+		graph.AddPass("read", reader);
+		if (addSecondReader)
+			graph.AddPass("read_again", reader);
+	}
+
+	void TestRenderGraphMultiReaderLayoutBaseline()
+	{
+		RenderGraph graph;
+		AddSampledMipPasses(graph, 1, true);
+		const auto& plan = graph.Build();
+		const auto color = plan.GetImageIndex("color");
+		const auto writer = plan.GetPassIndex("write");
+		const RenderGraph::ImageSubresourceRange mip1(1, 0);
+		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		bool writerScheduled = false;
+		uint32_t readersScheduled = 0;
+		for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
+		{
+			for (const auto& group : plan.GetSubmitBatch(i).graphicsGroups)
+			{
+				for (const auto& barrier : group.prologueBarriers)
+				{
+					if (barrier.image != color)
+						continue;
+					CHECK_TRUE(barrier.subresourceRange == mip1, "The barrier must target only mip 1!");
+					const auto masks = plan.GetBarrierMasks(barrier);
+					if (masks.oldLayout != layout)
+					{
+						CHECK_TRUE(readersScheduled > 0, "The writer and first reader must transition from the current layout!");
+						std::cout << "[RenderGraph baseline] Multi-reader layout mismatch at "
+							<< plan.GetPass(barrier.after).name << " (mip 1, previously planned " << layout
+							<< ", barrier old layout " << masks.oldLayout << ").\n";
+					}
+					layout = masks.newLayout;
+				}
+				for (const auto pass : group.passes)
+				{
+					if (pass == writer)
+					{
+						CHECK_TRUE(layout == VK_IMAGE_LAYOUT_GENERAL, "Storage write must start in GENERAL!");
+						writerScheduled = true;
+					}
+					else
+					{
+						CHECK_TRUE(writerScheduled && layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+							"Sampled reads must follow the writer in SHADER_READ_ONLY_OPTIMAL!");
+						++readersScheduled;
+					}
+				}
+			}
+		}
+		CHECK_TRUE(readersScheduled == 2, "Both sampled readers must be scheduled!");
+	}
+
+	void TestRenderGraphRemainingMipBaseline()
+	{
+		const RenderGraph::ImageSubresourceRange mip1(1, 0);
+		for (const uint32_t levelCount : std::array<uint32_t, 3>{1, 0, VK_REMAINING_MIP_LEVELS})
+		{
+			RenderGraph graph;
+			AddSampledMipPasses(graph, levelCount, false);
+			const auto& plan = graph.Build();
+			const auto color = plan.GetImageIndex("color");
+			const auto reader = plan.GetPassIndex("read");
+			bool writerScheduled = false;
+			bool readerScheduled = false;
+			bool hasMip1Transition = false;
+			for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
+			{
+				for (const auto& group : plan.GetSubmitBatch(i).graphicsGroups)
+				{
+					for (const auto& barrier : group.prologueBarriers)
+					{
+						if (barrier.image != color || barrier.after != reader || barrier.subresourceRange != mip1)
+							continue;
+						const auto masks = plan.GetBarrierMasks(barrier);
+						hasMip1Transition |= masks.oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
+							masks.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+					}
+					for (const auto pass : group.passes)
+					{
+						writerScheduled |= plan.GetPass(pass).name == "write";
+						readerScheduled |= pass == reader;
+					}
+				}
+			}
+			CHECK_TRUE(readerScheduled, "The never-cull sampled reader must be scheduled!");
+			if (levelCount == VK_REMAINING_MIP_LEVELS)
+			{
+				if (!writerScheduled || !hasMip1Transition)
+					std::cout << "[RenderGraph baseline] VK_REMAINING_MIP_LEVELS at mip 1 (writer scheduled "
+						<< writerScheduled << ", sampled transition planned " << hasMip1Transition << ").\n";
+			}
+			else
+			{
+				CHECK_TRUE(writerScheduled && hasMip1Transition,
+					"Explicit and zero mip counts must retain the writer and transition mip 1!");
+			}
+		}
+	}
+
 	void TestRenderGraphExternalImageLayouts()
 	{
 		RenderGraph graph;
@@ -1189,32 +1308,139 @@ namespace
 		CHECK_TRUE(summary.computeWaitPlanCount == 1, "Cross-queue write-after-write should wait on one queue sync plan!");
 	}
 
-	void TestPassWithoutExternalUsageIsCulled()
+	void TestRenderGraphCrossQueueReleaseBaseline()
 	{
-		RenderGraph graph;
+		for (const bool addGraphicsReader : {false, true})
+		{
+			RenderGraph graph;
+			RenderGraph::BufferInfo buffer;
+			buffer.SetSize(256);
+			buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+			graph.AddBuffer("shared", buffer);
 
-		RenderGraph::BufferInfo scratch;
-		scratch.SetSize(256);
-		scratch.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-		graph.AddBuffer("scratch", scratch);
+			RenderGraph::GraphicsPassInfo writer;
+			writer.AddDescriptorStorageBuffer("shared", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+			graph.AddPass("write", writer);
+			if (addGraphicsReader)
+			{
+				RenderGraph::GraphicsPassInfo reader;
+				reader.AddDescriptorUniformBuffer("shared", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+				reader.SetNeverCull();
+				graph.AddPass("graphics_read", reader);
+			}
 
-		RenderGraph::BufferInfo output;
-		output.SetAsExternal(RenderGraph::QueueType::COMPUTE);
-		graph.AddBuffer("output", output);
+			RenderGraph::ComputePassInfo reader;
+			reader.AddDescriptorUniformBuffer("shared", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+			reader.SetNeverCull();
+			graph.AddPass("compute_read", reader);
 
-		RenderGraph::ComputePassInfo unusedPass;
-		unusedPass.AddDescriptorStorageBuffer("scratch", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		graph.AddPass("unused", unusedPass);
+			const auto& plan = graph.Build();
+			const auto shared = plan.GetBufferIndex("shared");
+			const auto computeReader = plan.GetPassIndex("compute_read");
+			bool writerScheduled = false;
+			bool graphicsReaderScheduled = false;
+			bool bufferReleased = false;
+			bool bufferReleasedEarly = false;
+			bool computeWaits = false;
+			bool computeAcquires = false;
+			for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
+			{
+				const auto& batch = plan.GetSubmitBatch(i);
+				for (const auto& group : batch.graphicsGroups)
+				{
+					for (const auto pass : group.passes)
+					{
+						const auto& name = plan.GetPass(pass).name;
+						writerScheduled |= name == "write";
+						if (name == "graphics_read")
+						{
+							CHECK_TRUE(writerScheduled, "The graphics reader must follow the writer!");
+							graphicsReaderScheduled = true;
+						}
+					}
+					for (const auto& barrier : group.queueReleaseBarriers)
+					{
+						if (barrier.buffer != shared)
+							continue;
+						CHECK_TRUE(writerScheduled, "Graphics must write the buffer before releasing it!");
+						bufferReleased = true;
+						bufferReleasedEarly |= addGraphicsReader && !graphicsReaderScheduled;
+					}
+				}
+				for (const auto& group : batch.computeGroups)
+				{
+					if (std::ranges::find(group.passes, computeReader) == group.passes.end())
+						continue;
+					computeWaits |= std::ranges::any_of(group.queueWaitPlans, [](const auto& wait)
+					{
+						return wait.srcQueue == RenderGraph::QueueType::GRAPHICS;
+					});
+					computeAcquires |= std::ranges::any_of(group.prologueBarriers, [shared](const auto& barrier)
+					{
+						return barrier.buffer == shared;
+					});
+				}
+			}
+			CHECK_TRUE(bufferReleased && computeWaits && computeAcquires,
+				"The compute reader must wait for graphics and acquire the released buffer!");
+			CHECK_TRUE(graphicsReaderScheduled == addGraphicsReader, "The added graphics reader must remain scheduled!");
+			if (bufferReleasedEarly)
+				std::cout << "[RenderGraph baseline] Cross-queue buffer release precedes the last graphics read.\n";
+		}
+	}
 
-		RenderGraph::ComputePassInfo outputPass;
-		outputPass.AddDescriptorStorageBuffer("output", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		graph.AddPass("output", outputPass);
+	void TestRenderGraphDeadScratchBaseline()
+	{
+		for (const bool keepScratchPass : {false, true})
+		{
+			RenderGraph graph;
+			RenderGraph::BufferInfo scratch;
+			scratch.SetSize(256);
+			scratch.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			graph.AddBuffer("scratch", scratch);
 
-		graph.Build();
+			RenderGraph::BufferInfo output;
+			output.SetAsExternal(RenderGraph::QueueType::COMPUTE);
+			graph.AddBuffer("output", output);
 
-		const std::vector<std::string> names = RenderGraphTestProbe::GetScheduledPassNames(graph);
-		CHECK_TRUE(names.size() == 1, "Only the external output pass should be scheduled!");
-		CHECK_TRUE(names.front() == "output", "The unused pass should be culled!");
+			RenderGraph::ComputePassInfo scratchPass;
+			scratchPass.AddDescriptorStorageBuffer("scratch", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+			scratchPass.SetNeverCull(keepScratchPass);
+			graph.AddPass("write_scratch", scratchPass);
+
+			RenderGraph::ComputePassInfo outputPass;
+			outputPass.AddDescriptorStorageBuffer("output", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+			graph.AddPass("write_output", outputPass);
+
+			const auto& plan = graph.Build();
+			std::vector<std::string> scheduled;
+			for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
+				plan.GetSubmitBatch(i).ForEachGroup([&](const auto& group)
+				{
+					for (const auto pass : group.passes)
+						scheduled.push_back(plan.GetPass(pass).name);
+				});
+			CHECK_TRUE(scheduled.size() == (keepScratchPass ? 2u : 1u) &&
+				std::ranges::find(scheduled, "write_output") != scheduled.end(), "The external output must be scheduled!");
+			CHECK_TRUE((std::ranges::find(scheduled, "write_scratch") != scheduled.end()) == keepScratchPass,
+				"Only the never-cull scratch writer must be scheduled!");
+
+			const auto outputIndex = plan.GetBufferIndex("output");
+			CHECK_TRUE(!plan.GetBufferSubmitBoundary(outputIndex).IsEmpty(),
+				"The external output must have a live submit boundary!");
+			if (keepScratchPass)
+			{
+				const auto scratchIndex = plan.GetBufferIndex("scratch");
+				CHECK_TRUE(plan.GetBufferCount() == 2 && scratchIndex < plan.GetBufferCount() &&
+					scratchIndex != outputIndex,
+					"Live scratch must have its own physical buffer alongside the external output!");
+			}
+			else if (plan.GetBufferCount() != 1)
+			{
+				std::cout << "[RenderGraph baseline] The culled scratch writer leaves "
+					<< plan.GetBufferCount() << " physical buffers in the plan (one live external output).\n";
+			}
+		}
 	}
 
 	void TestNeverCullPassWithoutExternalUsageIsScheduled()
@@ -1958,6 +2184,8 @@ auto main(int argc, char** argv) -> int
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
 		TestRenderGraphBarrierMasks();
 		TestRenderGraphImageBarrierMasks();
+		TestRenderGraphMultiReaderLayoutBaseline();
+		TestRenderGraphRemainingMipBaseline();
 		TestRenderGraphExternalImageLayouts();
 		TestRenderGraphWriteAfterRead();
 #if defined(VK_EXT_mesh_shader)
@@ -1978,7 +2206,8 @@ auto main(int argc, char** argv) -> int
 		TestComputeToGraphicsBufferDependencyBuildsCrossQueueSync();
 		TestScheduledResourceBarriersAssignCrossQueuePlansDirectly();
 		TestCrossQueueWriteAfterWriteBuildsSync();
-		TestPassWithoutExternalUsageIsCulled();
+		TestRenderGraphCrossQueueReleaseBaseline();
+		TestRenderGraphDeadScratchBaseline();
 		TestNeverCullPassWithoutExternalUsageIsScheduled();
 		TestCullKeepsExternalUsageDependencies();
 		TestNonOverlappingInternalBuffersAliasByDefault();
