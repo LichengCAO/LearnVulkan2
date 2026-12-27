@@ -226,7 +226,7 @@ private:
 		QUEUE_ACQUIRE,
 	};
 
-	RenderGraph::BuildResult m_buildResult;
+	const RenderGraph::BuildSnapshot m_buildResult;
 	std::vector<std::unique_ptr<Buffer>> m_internalBuffers;
 	std::vector<std::unique_ptr<Image>> m_internalImages;
 	std::vector<Buffer*> m_buffers;
@@ -257,11 +257,13 @@ private:
 	static auto _CreateBarrierCommand(BarrierCommandData inData) -> std::unique_ptr<Command>;
 
 public:
-	RenderGraphInstance(const RenderGraph& inRenderGraph);
+	explicit RenderGraphInstance(RenderGraph::BuildSnapshot inBuildResult);
 	~RenderGraphInstance();
 	// Execution checks the frame, used queues and fences, and external bindings
 	// before queuing any graph commands. A preflight failure can be retried.
 	// After the first batch is queued for recording, an execution failure terminates the process.
+	// Use a separate instance for each in-flight execution. Complete every queue's
+	// submission through its DeviceContext before reusing or destroying the instance.
 	void Execute(const ExecuteInfo& inExecuteInfo);
 };
 

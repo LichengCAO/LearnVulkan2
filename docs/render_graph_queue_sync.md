@@ -6,8 +6,9 @@ RenderGraph 默认关闭。在 Device 构建中设置 `-DLVK2_ENABLE_RENDER_GRAP
 链接 `LVK2::lvk2` 的目标会继承 `MY_VULKAN_ENABLE_RENDER_GRAPH` 的值。
 仅构建 `rhi_host` 时不包含 RenderGraph。
 
-`Build()` 在 Host 上生成计划。可以通过返回值的 `GetSubmitBatch()` 查看各组的
-barrier，再用 `GetBarrierMasks()` 查看队列所有权拆分前的阶段、访问掩码和布局。
+`Build()` 在 Host 上生成计划并返回 `RenderGraph::BuildSnapshot`，即共享的只读
+`BuildResult`。可以通过 `snapshot->GetSubmitBatch()` 查看各组的 barrier，再用
+`snapshot->GetBarrierMasks()` 查看队列所有权拆分前的阶段、访问掩码和布局。
 对于外部资源，传入相应边界的 stage、access 和 image layout。空的进入或离开范围
 分别使用 TOP_OF_PIPE 或 BOTTOM_OF_PIPE，且不得包含访问位。
 
@@ -123,7 +124,59 @@ pass 回调通过 Graph 提供的命令缓冲录制。
 
 启用后，每个完整 PassGroup 成为独立的录制输入。多 subpass 的 managed RenderPass 仍作为一个整体录制。`DeviceContext` 通过现有任务调度器录制，仍可合并只含无状态命令的输入。`PassProcess` 按原有顺序在 `DeviceContext` 所属线程运行。原生提交保持原有的批次、队列、组顺序和同步对象。
 
-Internal resource 会跨 Execute 保留。调用者必须在同一 Instance 再次 Execute 或销毁前完成上一次 Execute。Swapchain size 改变时，应在相关 GPU 工作完成后重建整个 Instance。
+## 共享快照与在途帧
+
+持有快照或由快照构造的 `RenderGraphInstance` 即可保留该版本的计划。编辑、重新构建或销毁
+源图后，旧快照仍然可读，也可用来构造新 Instance。编辑和构建源图需要调用者排除并发访问。
+已发布的快照可由不同线程同时读取。成功构建后，只要源图未修改，`Build()` 和 `GetBuildResult()` 返回同一个快照。
+
+为每个在途帧持有一个 Instance。实例之间共享一份 `BuildResult` 的 pass、资源和调度元数据。
+每个 Instance 仍各自创建活跃的内部物理 Buffer 和 Image，并持有绑定到这些资源的已编译 barrier、
+渲染描述及执行数据。两帧在途时，内部物理资源和这些实例级数据有两份。Graph 计划使用的外部资源
+由调用者分配，分别通过当次 `ExecuteInfo` 绑定。每个 Context 也单独管理其 FrameSlot、录制和提交同步对象。
+
+下面的图仅使用 compute queue，包含活跃的 `compute` pass 和外部 `output` Buffer。
+`passA`、`passB` 是两帧的回调，`outputA`、`outputB` 是各帧的 `ExternalBufferInfo`。
+示例在同一个 Host 线程使用两个独立的 Context。
+
+```cpp
+auto snapshot = graph.Build();
+DeviceContext contextA(1);
+DeviceContext contextB(1);
+RenderGraphInstance frameA(snapshot);
+RenderGraphInstance frameB(snapshot);
+HostFence fenceA;
+HostFence fenceB;
+
+const auto submit = [](DeviceContext& context, RenderGraphInstance& frame,
+	HostFence& fence, const RenderGraphInstance::PassInfo& pass,
+	const RenderGraphInstance::ExternalBufferInfo& output)
+{
+	ExecuteInfo info;
+	info.SetDeviceContext(context);
+	info.SetUpPass("compute", pass);
+	info.SetUpExternalBuffer("output", output);
+	info.SetComputeCompletionFence(fence);
+	context.StartFrame();
+	frame.Execute(info);
+	context.EndFrame();
+};
+
+submit(contextA, frameA, fenceA, passA, outputA);
+submit(contextB, frameB, fenceB, passB, outputB);
+contextA.Wait(fenceA);
+contextB.Wait(fenceB);
+```
+
+每个 Context 保留其所属线程规则。用提交 fence 的 Context 确认完成，再复用或销毁对应 Instance。
+使用多个 queue role 时，确认该帧的所有 Graph completion fence 都已完成。内部资源会跨 Execute 保留。
+完成后可以在下次 Execute 时显式选择另一个 Context，并为本次提交提供绑定和 fence。
+Swapchain size 改变时，在相关 GPU 工作完成后重建使用该尺寸的 Instance。
+
+`LEARN_VULKAN_GPU_TESTS=1` 的 RenderGraph 测试使用一份快照、两个 Instance 和两个 Context。
+每帧使用一个 4 字节的内部 scratch Buffer 和一个 4 字节的外部输出 Buffer，共 16 字节 Buffer
+有效载荷。实际内存开销还包含 VMA 分配、驱动对象和各 Context 的提交资源。测试在消费任何一帧的
+completion fence 前提交两帧，并分别验证读回结果。同一原生 queue 和不同 queue family 分别报告。
 
 ## PassGroup 录制测量
 

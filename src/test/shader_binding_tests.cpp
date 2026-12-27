@@ -12,6 +12,9 @@
 #include "my_vulkan/resource/acceleration_structure.h"
 #include "my_vulkan/resource/buffer.h"
 #include "my_vulkan/pipeline/private/shader_reflect.h"
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+#include "utility/render_graph/render_graph_instance.h"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -186,7 +189,8 @@ struct ShaderBindingTestProbe
 		device._CreatePipelineAllocators();
 	}
 	static void StartGpu(
-	    VkInstance instance, VkPhysicalDevice physical, VkDevice deviceHandle, VkQueue queue, uint32_t family, bool rayTracing)
+	    VkInstance instance, VkPhysicalDevice physical, VkDevice deviceHandle,
+	    VkQueue graphicsQueue, uint32_t graphicsFamily, VkQueue computeQueue, uint32_t computeFamily, bool rayTracing)
 	{
 		auto& device = MyDevice::GetInstance();
 		DeviceCoreTestProbe::Instance(device) = instance;
@@ -197,9 +201,11 @@ struct ShaderBindingTestProbe
 		vkGetPhysicalDeviceProperties2(physical, &properties);
 		device.m_core.device.physical_device.properties = properties.properties;
 		DeviceCoreTestProbe::Device(device) = deviceHandle;
-		device.m_core.graphicsQueue = device.m_core.computeQueue = device.m_core.transferQueue = queue;
-		DeviceCoreTestProbe::Families(device).graphicsFamily = DeviceCoreTestProbe::Families(device).graphicsAndComputeFamily =
-		    DeviceCoreTestProbe::Families(device).transferFamily = family;
+		device.m_core.graphicsQueue = device.m_core.transferQueue = graphicsQueue;
+		device.m_core.computeQueue = computeQueue;
+		DeviceCoreTestProbe::Families(device).graphicsFamily = DeviceCoreTestProbe::Families(device).transferFamily =
+		    graphicsFamily;
+		DeviceCoreTestProbe::Families(device).graphicsAndComputeFamily = computeFamily;
 		device._CreateDescriptorSetLayoutAllocator();
 		device._CreateRenderTargetCache();
 		device._CreateShaderModuleAllocator();
@@ -1865,7 +1871,7 @@ namespace
 	public:
 		VkPhysicalDevice physical = VK_NULL_HANDLE;
 		bool rayTracing = false;
-		GpuDevice()
+		explicit GpuDevice(bool preferSeparateComputeFamily = false)
 		{
 			VK_CHECK(volkInitialize(), "Shader GPU tests require a Vulkan loader and a Vulkan 1.3 driver");
 			uint32_t count = 0;
@@ -1903,7 +1909,8 @@ namespace
 			VK_CHECK(vkEnumeratePhysicalDevices(m_instance, &count, nullptr));
 			std::vector<VkPhysicalDevice> devices(count);
 			VK_CHECK(vkEnumeratePhysicalDevices(m_instance, &count, devices.data()));
-			uint32_t family = UINT32_MAX;
+			uint32_t graphicsFamily = UINT32_MAX;
+			uint32_t computeFamily = UINT32_MAX;
 			for (const auto candidate : devices)
 			{
 				VkPhysicalDeviceProperties properties;
@@ -1918,18 +1925,26 @@ namespace
 					    (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
 					{
 						physical = candidate;
-						family = i;
+						graphicsFamily = computeFamily = i;
 						break;
 					}
 				if (physical != VK_NULL_HANDLE)
+				{
+					if (preferSeparateComputeFamily)
+						for (uint32_t i = 0; i < count; ++i)
+							if (i != graphicsFamily && (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))
+							{
+								computeFamily = i;
+								break;
+							}
 					break;
+				}
 			}
 			Require(physical != VK_NULL_HANDLE, "GPU tests require Vulkan 1.3 graphics/compute device");
 			const float priority = 1;
-			VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-			queue.queueFamilyIndex = family;
-			queue.queueCount = 1;
-			queue.pQueuePriorities = &priority;
+			std::array<VkDeviceQueueCreateInfo, 2> queues{};
+			queues[0] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, graphicsFamily, 1, &priority};
+			queues[1] = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, computeFamily, 1, &priority};
 			VkPhysicalDeviceVulkan13Features features13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
 			features13.synchronization2 = VK_TRUE;
 			VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -1967,8 +1982,8 @@ namespace
 				features13.pNext = &rayFeatures;
 			}
 			VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-			device.queueCreateInfoCount = 1;
-			device.pQueueCreateInfos = &queue;
+			device.queueCreateInfoCount = graphicsFamily == computeFamily ? 1u : 2u;
+			device.pQueueCreateInfos = queues.data();
 			device.pNext = &features12;
 			if (rayTracing)
 			{
@@ -1978,9 +1993,11 @@ namespace
 			VK_CHECK(vkCreateDevice(physical, &device, nullptr, &m_device),
 			    "Shader GPU tests require a Vulkan 1.3 graphics/compute device with synchronization2 and bufferDeviceAddress");
 			volkLoadDevice(m_device);
-			VkQueue handle;
-			vkGetDeviceQueue(m_device, family, 0, &handle);
-			ShaderBindingTestProbe::StartGpu(m_instance, physical, m_device, handle, family, rayTracing);
+			VkQueue graphicsQueue, computeQueue;
+			vkGetDeviceQueue(m_device, graphicsFamily, 0, &graphicsQueue);
+			vkGetDeviceQueue(m_device, computeFamily, 0, &computeQueue);
+			ShaderBindingTestProbe::StartGpu(m_instance, physical, m_device,
+			    graphicsQueue, graphicsFamily, computeQueue, computeFamily, rayTracing);
 			m_attached = true;
 			VkPhysicalDeviceProperties properties;
 			vkGetPhysicalDeviceProperties(physical, &properties);
@@ -2010,6 +2027,149 @@ namespace
 		vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, destination, 0,
 		    1, &barrier, 0, nullptr, 0, nullptr);
 	}
+
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+	void TestGpuRenderGraphFrames(ShaderFiles& files)
+	{
+		const auto& device = MyDevice::GetInstance();
+		const auto graphicsFamily = device.GetQueueFamilyIndexOfType(QueueFamilyType::GRAPHICS);
+		const auto computeFamily = device.GetQueueFamilyIndexOfType(QueueFamilyType::COMPUTE);
+		const bool aliasesQueue = device.GetQueueOfType(QueueFamilyType::GRAPHICS) ==
+		    device.GetQueueOfType(QueueFamilyType::COMPUTE);
+
+		const auto writeShader = files.Compile("gpu_render_graph_write", shaderc_compute_shader, R"(#version 450
+layout(local_size_x=1) in;
+layout(set=0,binding=0) writeonly buffer Scratch { uint value; } scratch;
+layout(push_constant) uniform Seed { uint value; } seed;
+void main() { scratch.value = seed.value; })");
+		const auto copyShader = files.Compile("gpu_render_graph_copy", shaderc_compute_shader, R"(#version 450
+layout(local_size_x=1) in;
+layout(set=0,binding=0) readonly buffer Scratch { uint value; } scratch;
+layout(set=0,binding=1) writeonly buffer Result { uint value; } result;
+void main() { result.value = scratch.value + 1u; })");
+		ComputeShaderProgram writer, reader;
+		ComputeShaderProgramCreateInfo writerInfo, readerInfo;
+		writerInfo.SetShader(writeShader);
+		readerInfo.SetShader(copyShader);
+		MyDevice::GetInstance().CreateComputeShaderProgram(writer, writerInfo.Finalize());
+		MyDevice::GetInstance().CreateComputeShaderProgram(reader, readerInfo.Finalize());
+
+		auto snapshot = []
+		{
+			RenderGraph graph;
+			RenderGraph::BufferInfo scratch;
+			scratch.SetSize(sizeof(uint32_t));
+			scratch.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			graph.AddBuffer("scratch", scratch);
+			RenderGraph::BufferInfo output;
+			output.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+			graph.AddBuffer("output", output);
+
+			RenderGraph::ComputePassInfo write;
+			write.AddDescriptorStorageBuffer("scratch", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, RenderGraph::AccessMode::Write);
+			graph.AddPass("write", write);
+			// The fixture's graphics queue also supports compute dispatch outside a render pass.
+			RenderGraph::GraphicsPassInfo copy;
+			copy.AddDescriptorStorageBuffer("scratch", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, RenderGraph::AccessMode::Read);
+			copy.AddDescriptorStorageBuffer("output", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, RenderGraph::AccessMode::Write);
+			graph.AddPass("copy", copy);
+			return graph.Build();
+		}();
+
+		struct Frame
+		{
+			Buffer output;
+			HostFence graphicsFence, computeFence;
+			VkBuffer scratch = VK_NULL_HANDLE;
+			RenderGraphInstance instance;
+			DeviceContext context{1};
+
+			explicit Frame(const RenderGraph::BuildSnapshot& snapshot) : instance(snapshot)
+			{
+				BufferCreateInfo info;
+				info.SetBufferSize(sizeof(uint32_t)).SetBufferUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+				    .CustomizeMemoryProperty(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+				output.Create(info);
+				const uint32_t initial = 0;
+				Buffer::UploadToDeviceInline(output, 0, &initial, sizeof(initial));
+			}
+		};
+		Frame first(snapshot), second(snapshot);
+		snapshot.reset();
+		const auto submitFrame = [&](Frame& frame, uint32_t seed)
+		{
+			RenderGraphInstance::ExecuteInfo execute;
+			execute.SetDeviceContext(frame.context);
+			execute.SetGraphicsCompletionFence(frame.graphicsFence);
+			execute.SetComputeCompletionFence(frame.computeFence);
+			execute.SetUpExternalBuffer("output", {.pBuffer = &frame.output,
+			    .enteringStage = VK_PIPELINE_STAGE_2_HOST_BIT, .enteringAccess = VK_ACCESS_2_HOST_WRITE_BIT,
+			    .leavingStage = VK_PIPELINE_STAGE_2_HOST_BIT, .leavingAccess = VK_ACCESS_2_HOST_READ_BIT});
+
+			RenderGraphInstance::PassInfo write;
+			write.SetProcess([&, seed](RenderGraphInstance::ExecutionContext& context)
+			{
+				const Buffer& scratch = *context.ResolveBuffer("scratch");
+				frame.scratch = scratch.GetVkBuffer();
+				context.RecordCommands([&](CommandBuffer& commands)
+				{
+					ShaderResources resources;
+					resources.SetBuffer("scratch", scratch, 0, sizeof(seed));
+					commands.BindComputeProgram(writer);
+					commands.BindComputeShaderResource(resources);
+					commands.PushConstants(writer.GetLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(seed), &seed);
+					commands.Dispatch(1);
+				});
+			});
+			execute.SetUpPass("write", write);
+
+			RenderGraphInstance::PassInfo copy;
+			copy.SetProcess([&](RenderGraphInstance::ExecutionContext& context)
+			{
+				const Buffer& scratch = *context.ResolveBuffer("scratch");
+				const Buffer& output = *context.ResolveBuffer("output");
+				context.RecordCommands([&](CommandBuffer& commands)
+				{
+					ShaderResources resources;
+					resources.SetBuffer("scratch", scratch, 0, sizeof(uint32_t));
+					resources.SetBuffer("result", output, 0, sizeof(uint32_t));
+					commands.BindComputeProgram(reader);
+					commands.BindComputeShaderResource(resources);
+					commands.Dispatch(1);
+				});
+			});
+			execute.SetUpPass("copy", copy);
+			frame.context.StartFrame();
+			frame.instance.Execute(execute);
+			frame.context.EndFrame();
+		};
+
+		submitFrame(first, 17);
+		submitFrame(second, 43);
+		Require(first.computeFence.HasUnconsumedSubmission() && first.graphicsFence.HasUnconsumedSubmission() &&
+		        second.computeFence.HasUnconsumedSubmission() && second.graphicsFence.HasUnconsumedSubmission(),
+		    "Both RenderGraph frames must submit before either frame's completion is consumed");
+		Throws([&] { (void)second.context.Poll(first.computeFence); }, "another submission manager");
+		Throws([&] { first.context.Wait(second.graphicsFence); }, "another submission manager");
+		Require(first.scratch && second.scratch && first.scratch != second.scratch,
+		    "Instances sharing a snapshot must own distinct scratch buffers");
+
+		const auto readFrame = [](Frame& frame) -> uint32_t
+		{
+			frame.context.Wait(frame.graphicsFence);
+			frame.context.Wait(frame.computeFence);
+			uint32_t value = 0;
+			Buffer::DownloadFromDeviceInline(frame.output, 0, &value, sizeof(value));
+			return value;
+		};
+		Require(readFrame(second) == 44 && readFrame(first) == 18,
+		    "Independent RenderGraph frames must publish their own scratch results to their own output bindings");
+		std::cout << "GPU RenderGraph shared snapshot: both frames submitted before either completion was consumed, "
+		          << "graphics family " << graphicsFamily << ", compute family " << computeFamily
+		          << (aliasesQueue ? " (one native queue)," : " (distinct native queues),")
+		          << " readbacks 18 and 44 passed.\n";
+	}
+#endif
 
 	void TestGpuCompute(ShaderFiles& files)
 	{
@@ -2328,11 +2488,25 @@ void RunShaderBindingTests()
 			GpuDevice device;
 			TestGpuCompute(files);
 			TestGpuGraphics(files);
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+			TestGpuRenderGraphFrames(files);
+#endif
 			if (device.rayTracing)
 				TestGpuRayTracing(files);
 			else
 				std::cout << "GPU ray tracing smoke skipped: required extensions/features unavailable.\n";
 		}
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+		{
+			GpuDevice device(/*preferSeparateComputeFamily=*/true);
+			const auto& owner = MyDevice::GetInstance();
+			if (owner.GetQueueFamilyIndexOfType(QueueFamilyType::COMPUTE) !=
+			    owner.GetQueueFamilyIndexOfType(QueueFamilyType::GRAPHICS))
+				TestGpuRenderGraphFrames(files);
+			else
+				std::cout << "GPU RenderGraph distinct-family run skipped. No separate compute family on this device.\n";
+		}
+#endif
 		Require(validationErrors == 0, "GPU smoke tests reported Vulkan validation errors");
 		std::cout << "GPU compute readback, five-frame recycling and offscreen depth draw passed.\n";
 	}

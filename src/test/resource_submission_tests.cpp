@@ -604,7 +604,7 @@ struct ResourceSubmissionTestProbe
                 graph.AddExtraPassDependency("graphics", "compute");
             }
             graph.Build();
-            RenderGraphInstance instance(graph);
+            RenderGraphInstance instance(graph.GetBuildResult());
             HostFence graphicsFence, computeFence;
             RenderGraphInstance::ExecuteInfo execute;
             execute.SetDeviceContext(*context);
@@ -704,7 +704,7 @@ struct ResourceSubmissionTestProbe
             auto other = _Context();
             context->StartFrame();
             other->StartFrame();
-            RenderGraphInstance instance(graph);
+            RenderGraphInstance instance(graph.GetBuildResult());
             HostFence graphicsFence, computeFence;
             RenderGraphInstance::ExecuteInfo execute;
             execute.SetDeviceContext(*context);
@@ -786,7 +786,7 @@ struct ResourceSubmissionTestProbe
         HookScope hooks(destroyed);
         auto context = _Context();
         context->StartFrame();
-        RenderGraphInstance instance(graph);
+        RenderGraphInstance instance(graph.GetBuildResult());
         HostFence graphicsFence, computeFence;
         RenderGraphInstance::ExecuteInfo execute;
         execute.SetDeviceContext(*context);
@@ -918,7 +918,7 @@ struct ResourceSubmissionTestProbe
             graph.AddPass("consume", consume);
             graph.Build();
 
-            RenderGraphInstance instance(graph);
+            RenderGraphInstance instance(graph.GetBuildResult());
             std::array<Image, 2> imports;
             for (uint32_t index = 0; index < imports.size(); ++index)
             {
@@ -1106,7 +1106,7 @@ struct ResourceSubmissionTestProbe
             graph.Build();
 
             auto context = _Context();
-            RenderGraphInstance instance(graph);
+            RenderGraphInstance instance(graph.GetBuildResult());
             HostFence fence;
             RenderGraphInstance::ExecuteInfo execute;
             execute.SetDeviceContext(*context);
@@ -1202,7 +1202,7 @@ struct ResourceSubmissionTestProbe
             graph.AddPass(names[i], group);
         }
         graph.Build();
-        RenderGraphInstance instance(graph);
+        RenderGraphInstance instance(graph.GetBuildResult());
 
         const auto mix = [](uint64_t value, size_t rounds) -> uint64_t
         {
@@ -1307,7 +1307,7 @@ struct ResourceSubmissionTestProbe
         } idle;
         // DeviceContext teardown uses the submission fixture's counted idle hook.
         auto context = _Context();
-        RenderGraphInstance instance(inGraph);
+        RenderGraphInstance instance(inGraph.GetBuildResult());
         HostFence graphicsFence, computeFence;
         RenderGraphInstance::ExecuteInfo execute;
         execute.SetDeviceContext(*context);

@@ -851,7 +851,7 @@ void TestRenderGraphAllocatesOnlyLiveScratch()
 
         const auto expectedCreates = keepScratchPass ? 1u : 0u;
         {
-            RenderGraphInstance instance(graph);
+            RenderGraphInstance instance(graph.GetBuildResult());
             CHECK_TRUE(hooks.state.creates == expectedCreates && hooks.state.imageCreates == expectedCreates &&
                 BufferAllocationTestProbe::AllocationCount() == 2 * expectedCreates,
                 "Instance creation must allocate native scratch only for the live pass!");

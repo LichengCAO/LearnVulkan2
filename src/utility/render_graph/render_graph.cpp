@@ -136,11 +136,6 @@ auto RenderGraph::ImageInfo::NormalizeSubresourceRange(const ImageSubresourceRan
 	return result;
 }
 
-auto RenderGraph::BuildResult::IsValid() const -> bool
-{
-	return valid;
-}
-
 auto RenderGraph::BuildResult::GetPassCount() const -> size_t
 {
 	return passes.size();
@@ -640,8 +635,7 @@ auto RenderGraph::_GetPassIndex(const std::string& inName) const -> PassIndex
 
 void RenderGraph::_InvalidateBuild()
 {
-	m_built = false;
-	m_buildResult = {};
+	m_buildResult.reset();
 }
 
 auto RenderGraph::_CreateBuildContext() const -> BuildContext
@@ -2653,15 +2647,16 @@ void RenderGraph::_BuildManagedRenderPassPlans(
 	}
 }
 
-auto RenderGraph::Build() -> const BuildResult&
+auto RenderGraph::Build() -> BuildSnapshot
 {
-	if (m_built)
+	if (m_buildResult)
 	{
 		return m_buildResult;
 	}
 
 	BuildContext context = _CreateBuildContext();
-	BuildResult buildResult;
+	std::shared_ptr<BuildResult> pendingResult(new BuildResult);
+	BuildResult& buildResult = *pendingResult;
 	_ResolvePassUsages(context);
 	_BuildPassDependencies(context, /*inForCulling=*/true);
 	_CullPasses(context);
@@ -2701,15 +2696,13 @@ auto RenderGraph::Build() -> const BuildResult&
 		}
 	}
 	CHECK_TRUE(scheduledPassCount == activePassCount, "Render graph has a dependency cycle!");
-	buildResult.valid = true;
-	m_buildResult = std::move(buildResult);
-	m_built = true;
+	m_buildResult = std::move(pendingResult);
 	return m_buildResult;
 }
 
-auto RenderGraph::GetBuildResult() const -> const BuildResult&
+auto RenderGraph::GetBuildResult() const -> BuildSnapshot
 {
-	CHECK_TRUE(m_built && m_buildResult.IsValid(), "Render graph must be built before reading its build result!");
+	CHECK_TRUE(m_buildResult != nullptr, "Render graph must be built before reading its build result!");
 	return m_buildResult;
 }
 

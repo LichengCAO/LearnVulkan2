@@ -7,6 +7,7 @@
 #include "my_vulkan/pipeline/render_pass_desc.h"
 #include "my_vulkan/pipeline/framebuffer_desc.h"
 
+#include <memory>
 #include <unordered_set>
 
 class Buffer;
@@ -282,6 +283,7 @@ private:
 		}
 	};
 
+public:
 	class BuildResult
 	{
 		friend class RenderGraph;
@@ -305,13 +307,15 @@ private:
 		std::unordered_map<std::string, NamedResource> namedBuffers;
 		std::unordered_map<std::string, NamedResource> namedImages;
 		std::unordered_map<std::string, PassIndex> nameToPass;
-		bool valid = false;
+
+		BuildResult() = default;
+		BuildResult(const BuildResult&) = delete;
+		auto operator=(const BuildResult&) -> BuildResult& = delete;
 
 		auto _GetNamedBuffer(const std::string& inName) const -> const NamedResource&;
 		auto _GetNamedImage(const std::string& inName) const -> const NamedResource&;
 
 	public:
-		auto IsValid() const->bool;
 		// Pass records retain declared resource names even when the pass is culled.
 		// Culled passes have no physical usage indices.
 		auto GetPassCount() const->size_t;
@@ -341,7 +345,9 @@ private:
 			VkPipelineStageFlags2 inExternalStage = 0, VkAccessFlags2 inExternalAccess = 0,
 			VkImageLayout inExternalLayout = VK_IMAGE_LAYOUT_UNDEFINED) const -> BarrierMasks;
 	};
+	using BuildSnapshot = std::shared_ptr<const BuildResult>;
 
+private:
 	struct BuildContext
 	{
 		struct ImageUsageRef
@@ -672,9 +678,8 @@ private:
 	std::unordered_map<std::string, BufferIndex> m_nameToBuffer;
 	std::unordered_map<std::string, ImageIndex> m_nameToImage;
 	std::unordered_map<std::string, PassIndex> m_nameToPass;
-	BuildResult m_buildResult;
+	BuildSnapshot m_buildResult;
 	bool m_enableResourceAliasing = true;
-	bool m_built = false;
 
 private:
 	static auto _GetQueueType(PassType inType) -> QueueType;
@@ -703,8 +708,11 @@ public:
 	void AddPass(const std::string& inName, const RenderGraph::PassInfo& inPassInfo);
 	void AddExtraPassDependency(const std::string& inHappensSooner, const std::string& inHappensLater);
 	void EnableResourceAliasing(bool inEnable);
-	auto Build() -> const BuildResult&;
-	auto GetBuildResult() const -> const BuildResult&;
+	// Retain the snapshot to use its plan after editing or destroying this graph.
+	// Callers exclude conflicting access to the graph builder. Published snapshots
+	// support concurrent reads independently of the builder and other snapshots.
+	auto Build() -> BuildSnapshot;
+	auto GetBuildResult() const -> BuildSnapshot;
 };
 
 #endif // MY_VULKAN_ENABLE_RENDER_GRAPH

@@ -83,8 +83,8 @@ void RenderGraphInstance::ExecutionContext::ConfigureGraphicsPipelineState(
 	GraphicsPipelineStateInfo& inoutStateInfo) const
 {
 	CHECK_TRUE(m_pInstance != nullptr, "Render graph execution context is not initialized!");
-	CHECK_TRUE(m_currentPass < m_pInstance->m_buildResult.GetPassCount(), "No current render graph pass!");
-	const RenderGraph::PassType passType = m_pInstance->m_buildResult.GetPass(m_currentPass).type;
+	CHECK_TRUE(m_currentPass < m_pInstance->m_buildResult->GetPassCount(), "No current render graph pass!");
+	const RenderGraph::PassType passType = m_pInstance->m_buildResult->GetPass(m_currentPass).type;
 	CHECK_TRUE(
 		passType == RenderGraph::PassType::RENDER_PASS || passType == RenderGraph::PassType::SUBPASS,
 		"Graphics pipeline state can only be configured by a graph-managed render pass!");
@@ -98,7 +98,7 @@ void RenderGraphInstance::ExecutionContext::RecordCommands(
 {
 	CHECK_TRUE(m_pInstance != nullptr, "Render graph execution context is not initialized!");
 	CHECK_TRUE(inProcess != nullptr, "Render graph pass command recording process is empty!");
-	CHECK_TRUE(m_currentPass < m_pInstance->m_buildResult.GetPassCount(), "No current render graph pass!");
+	CHECK_TRUE(m_currentPass < m_pInstance->m_buildResult->GetPassCount(), "No current render graph pass!");
 	CHECK_TRUE(m_pCommandBuffer != nullptr, "Command recording needs a command buffer!");
 	inProcess(*m_pCommandBuffer);
 }
@@ -176,14 +176,14 @@ void RenderGraphInstance::ExecuteInfo::SetComputeCompletionFence(HostFence& inCo
 	m_computeCompletionFence = &inCompletionFence;
 }
 
-RenderGraphInstance::RenderGraphInstance(const RenderGraph& inRenderGraph)
-	: m_buildResult(inRenderGraph.GetBuildResult())
+RenderGraphInstance::RenderGraphInstance(RenderGraph::BuildSnapshot inBuildResult)
+	: m_buildResult(std::move(inBuildResult))
 {
-	CHECK_TRUE(m_buildResult.IsValid(), "Render graph must be built before creating an instance!");
+	CHECK_TRUE(m_buildResult != nullptr, "Render graph must be built before creating an instance!");
 
-	m_externalBufferInfos.resize(m_buildResult.GetBufferCount());
-	m_externalImageInfos.resize(m_buildResult.GetImageCount());
-	m_passInfos.resize(m_buildResult.GetPassCount());
+	m_externalBufferInfos.resize(m_buildResult->GetBufferCount());
+	m_externalImageInfos.resize(m_buildResult->GetImageCount());
+	m_passInfos.resize(m_buildResult->GetPassCount());
 	_SetUpInternalResources();
 	_BuildCompiledGraphPlan();
 }
@@ -197,7 +197,7 @@ void RenderGraphInstance::_ApplyExternalResources(const ExecuteInfo& inExecuteIn
 
 	for (const ExecuteInfo::ExternalBufferBinding& binding : inExecuteInfo.m_externalBuffers)
 	{
-		const auto& resource = m_buildResult._GetNamedBuffer(binding.name);
+		const auto& resource = m_buildResult->_GetNamedBuffer(binding.name);
 		CHECK_TRUE(resource.external, "Render graph buffer is not external!");
 		const BufferIndex index = resource.physicalIndex;
 		if (index == INVALID_INDEX)
@@ -213,7 +213,7 @@ void RenderGraphInstance::_ApplyExternalResources(const ExecuteInfo& inExecuteIn
 
 	for (const ExecuteInfo::ExternalImageBinding& binding : inExecuteInfo.m_externalImages)
 	{
-		const auto& resource = m_buildResult._GetNamedImage(binding.name);
+		const auto& resource = m_buildResult->_GetNamedImage(binding.name);
 		CHECK_TRUE(resource.external, "Render graph image is not external!");
 		const ImageIndex index = resource.physicalIndex;
 		if (index == INVALID_INDEX)
@@ -230,17 +230,17 @@ void RenderGraphInstance::_ApplyExternalResources(const ExecuteInfo& inExecuteIn
 
 void RenderGraphInstance::_ApplyPasses(const ExecuteInfo& inExecuteInfo)
 {
-	m_passInfos.assign(m_buildResult.GetPassCount(), {});
-	std::vector<bool> configuredPasses(m_buildResult.GetPassCount(), false);
+	m_passInfos.assign(m_buildResult->GetPassCount(), {});
+	std::vector<bool> configuredPasses(m_buildResult->GetPassCount(), false);
 
 	for (const ExecuteInfo::PassBinding& binding : inExecuteInfo.m_passes)
 	{
-		const PassIndex index = m_buildResult.GetPassIndex(binding.name);
+		const PassIndex index = m_buildResult->GetPassIndex(binding.name);
 		CHECK_TRUE(index < configuredPasses.size(), "Invalid render graph pass index!");
 		CHECK_TRUE(!configuredPasses[index], "Render graph pass is already set up!");
 		CHECK_TRUE(binding.info.m_process != nullptr, "Render graph pass process cannot be empty!");
 
-		const RenderGraph::PassRecord& pass = m_buildResult.GetPass(index);
+		const RenderGraph::PassRecord& pass = m_buildResult->GetPass(index);
 		CHECK_TRUE(
 			pass.type == RenderGraph::PassType::RENDER_PASS || pass.type == RenderGraph::PassType::SUBPASS ||
 			(binding.info.m_colorClearValueOverrides.empty() && !binding.info.m_depthStencilClearValueOverride.has_value()),
@@ -274,9 +274,9 @@ void RenderGraphInstance::_ApplyPasses(const ExecuteInfo& inExecuteInfo)
 		configuredPasses[index] = true;
 	}
 
-	for (PassIndex index = 0; index < m_buildResult.GetPassCount(); ++index)
+	for (PassIndex index = 0; index < m_buildResult->GetPassCount(); ++index)
 	{
-		if (!m_buildResult.GetPass(index).active)
+		if (!m_buildResult->GetPass(index).active)
 		{
 			continue;
 		}
@@ -286,26 +286,26 @@ void RenderGraphInstance::_ApplyPasses(const ExecuteInfo& inExecuteInfo)
 
 auto RenderGraphInstance::_GetBuffer(const std::string& inName) const -> Buffer*
 {
-	const BufferIndex index = m_buildResult.GetBufferIndex(inName);
+	const BufferIndex index = m_buildResult->GetBufferIndex(inName);
 	CHECK_TRUE(index < m_buffers.size() && m_buffers[index] != nullptr, "Render graph buffer is not available!");
 	return m_buffers[index];
 }
 
 auto RenderGraphInstance::_GetImage(const std::string& inName) const -> Image*
 {
-	const ImageIndex index = m_buildResult.GetImageIndex(inName);
+	const ImageIndex index = m_buildResult->GetImageIndex(inName);
 	CHECK_TRUE(index < m_images.size() && m_images[index] != nullptr, "Render graph image is not available!");
 	return m_images[index];
 }
 
 void RenderGraphInstance::_SetUpInternalResources()
 {
-	m_buffers.resize(m_buildResult.GetBufferCount(), nullptr);
-	m_images.resize(m_buildResult.GetImageCount(), nullptr);
+	m_buffers.resize(m_buildResult->GetBufferCount(), nullptr);
+	m_images.resize(m_buildResult->GetImageCount(), nullptr);
 
-	for (BufferIndex index = 0; index < m_buildResult.GetBufferCount(); ++index)
+	for (BufferIndex index = 0; index < m_buildResult->GetBufferCount(); ++index)
 	{
-		const RenderGraph::BufferInfo& graphBuffer = m_buildResult.GetBufferInfo(index);
+		const RenderGraph::BufferInfo& graphBuffer = m_buildResult->GetBufferInfo(index);
 		if (graphBuffer.m_external)
 		{
 			continue;
@@ -330,16 +330,16 @@ void RenderGraphInstance::_SetUpInternalResources()
 		m_internalBuffers.push_back(std::move(buffer));
 	}
 
-	for (BufferIndex index = 0; index < m_buildResult.GetBufferCount(); ++index)
+	for (BufferIndex index = 0; index < m_buildResult->GetBufferCount(); ++index)
 	{
-		const RenderGraph::BufferInfo& graphBuffer = m_buildResult.GetBufferInfo(index);
+		const RenderGraph::BufferInfo& graphBuffer = m_buildResult->GetBufferInfo(index);
 		CHECK_TRUE(graphBuffer.m_external || m_buffers[index] != nullptr,
 			"Internal render graph buffer is not available!");
 	}
 
-	for (ImageIndex index = 0; index < m_buildResult.GetImageCount(); ++index)
+	for (ImageIndex index = 0; index < m_buildResult->GetImageCount(); ++index)
 	{
-		const RenderGraph::ImageInfo& graphImage = m_buildResult.GetImageInfo(index);
+		const RenderGraph::ImageInfo& graphImage = m_buildResult->GetImageInfo(index);
 		if (graphImage.m_external)
 		{
 			continue;
@@ -387,9 +387,9 @@ void RenderGraphInstance::_SetUpInternalResources()
 		m_internalImages.push_back(std::move(image));
 	}
 
-	for (ImageIndex index = 0; index < m_buildResult.GetImageCount(); ++index)
+	for (ImageIndex index = 0; index < m_buildResult->GetImageCount(); ++index)
 	{
-		const RenderGraph::ImageInfo& graphImage = m_buildResult.GetImageInfo(index);
+		const RenderGraph::ImageInfo& graphImage = m_buildResult->GetImageInfo(index);
 		CHECK_TRUE(graphImage.m_external || m_images[index] != nullptr,
 			"Internal render graph image is not available!");
 	}
@@ -397,9 +397,9 @@ void RenderGraphInstance::_SetUpInternalResources()
 
 void RenderGraphInstance::_BindExternalResources()
 {
-	for (BufferIndex index = 0; index < m_buildResult.GetBufferCount(); ++index)
+	for (BufferIndex index = 0; index < m_buildResult->GetBufferCount(); ++index)
 	{
-		const RenderGraph::BufferInfo& graphBuffer = m_buildResult.GetBufferInfo(index);
+		const RenderGraph::BufferInfo& graphBuffer = m_buildResult->GetBufferInfo(index);
 		if (graphBuffer.m_external)
 		{
 			CHECK_TRUE(m_externalBufferInfos[index].has_value(), "External render graph buffer is not set up!");
@@ -415,9 +415,9 @@ void RenderGraphInstance::_BindExternalResources()
 		CHECK_TRUE(m_buffers[index] != nullptr, "Render graph buffer is not available!");
 	}
 
-	for (ImageIndex index = 0; index < m_buildResult.GetImageCount(); ++index)
+	for (ImageIndex index = 0; index < m_buildResult->GetImageCount(); ++index)
 	{
-		const RenderGraph::ImageInfo& graphImage = m_buildResult.GetImageInfo(index);
+		const RenderGraph::ImageInfo& graphImage = m_buildResult->GetImageInfo(index);
 		if (graphImage.m_external)
 		{
 			CHECK_TRUE(m_externalImageInfos[index].has_value(), "External render graph image is not set up!");
@@ -448,7 +448,7 @@ void RenderGraphInstance::_CompileManagedRenderPass(
 	const bool hasExternalAttachment = std::any_of(plan.attachments.begin(), plan.attachments.end(),
 		[&](const RenderGraph::SubmitBatch::ManagedAttachmentPlan& inAttachment)
 		{
-			return m_buildResult.GetImageInfo(inAttachment.image).m_external;
+			return m_buildResult->GetImageInfo(inAttachment.image).m_external;
 		});
 	if (hasExternalAttachment)
 	{
@@ -462,7 +462,7 @@ void RenderGraphInstance::_CompileManagedRenderPass(
 
 	for (const auto& subpass : plan.subpasses)
 	{
-		for (const auto& usage : m_buildResult.GetPass(subpass.pass).imageUsages)
+		for (const auto& usage : m_buildResult->GetPass(subpass.pass).imageUsages)
 		{
 			if (usage.type == RenderGraph::ResourceUsageType::COLOR_ATTACHMENT && usage.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
 			{
@@ -557,13 +557,13 @@ auto RenderGraphInstance::_CreateManagedRenderPass(
 		if (dependency.resourceType == RenderGraph::ResourceType::IMAGE)
 		{
 			const RenderGraph::AccessState state =
-				m_buildResult.GetImageAccessState(dependency.before, dependency.image, dependency.subresourceRange);
+				m_buildResult->GetImageAccessState(dependency.before, dependency.image, dependency.subresourceRange);
 			subpassAvailableStages[beforeIter->second] |= state.stage;
 			subpassAvailableAccesses[beforeIter->second] |= state.access;
 		}
 		else
 		{
-			const RenderGraph::AccessState state = m_buildResult.GetBufferAccessState(dependency.before, dependency.buffer);
+			const RenderGraph::AccessState state = m_buildResult->GetBufferAccessState(dependency.before, dependency.buffer);
 			subpassAvailableStages[beforeIter->second] |= state.stage;
 			subpassAvailableAccesses[beforeIter->second] |= state.access;
 		}
@@ -653,13 +653,13 @@ auto RenderGraphInstance::_CreateManagedRenderPass(
 			if (dependency.resourceType == RenderGraph::ResourceType::IMAGE)
 			{
 				const RenderGraph::AccessState state =
-					m_buildResult.GetImageAccessState(dependency.after, dependency.image, dependency.subresourceRange);
+					m_buildResult->GetImageAccessState(dependency.after, dependency.image, dependency.subresourceRange);
 				dstStage = state.stage;
 				dstAccess = state.access;
 			}
 			else
 			{
-				const RenderGraph::AccessState state = m_buildResult.GetBufferAccessState(dependency.after, dependency.buffer);
+				const RenderGraph::AccessState state = m_buildResult->GetBufferAccessState(dependency.after, dependency.buffer);
 				dstStage = state.stage;
 				dstAccess = state.access;
 			}
@@ -723,7 +723,7 @@ auto RenderGraphInstance::_CreateManagedRenderPass(
 
 void RenderGraphInstance::_BuildCompiledGraphPlan()
 {
-	m_compiledPlan.submitBatches.resize(m_buildResult.GetSubmitBatchCount());
+	m_compiledPlan.submitBatches.resize(m_buildResult->GetSubmitBatchCount());
 
 	std::unordered_map<uint64_t, uint32_t> queueSyncEdgeToIndex;
 
@@ -785,9 +785,9 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 		inoutGroup.queueRelease = _CompileBarrier(inGroup.queueReleaseBarriers, BarrierCommandMode::QUEUE_RELEASE);
 	};
 
-	for (uint32_t submitIndex = 0; submitIndex < m_buildResult.GetSubmitBatchCount(); ++submitIndex)
+	for (uint32_t submitIndex = 0; submitIndex < m_buildResult->GetSubmitBatchCount(); ++submitIndex)
 	{
-		const RenderGraph::SubmitBatch& submitBatch = m_buildResult.GetSubmitBatch(submitIndex);
+		const RenderGraph::SubmitBatch& submitBatch = m_buildResult->GetSubmitBatch(submitIndex);
 
 		CompiledSubmitBatch& compiledSubmit = m_compiledPlan.submitBatches[submitIndex];
 		compiledSubmit.graphicsGroups.resize(submitBatch.graphicsGroups.size());
@@ -906,8 +906,8 @@ auto RenderGraphInstance::_CompileBarrier(
 	{
 		// Interior barriers on external resources still need the per-execution handle.
 		const bool usesExternalResource = plan.resourceType == RenderGraph::ResourceType::IMAGE
-			? m_buildResult.GetImageInfo(plan.image).m_external
-			: m_buildResult.GetBufferInfo(plan.buffer).m_external;
+			? m_buildResult->GetImageInfo(plan.image).m_external
+			: m_buildResult->GetBufferInfo(plan.buffer).m_external;
 		if (!usesExternalResource)
 		{
 			fixedPlans.push_back(plan);
@@ -943,7 +943,7 @@ void RenderGraphInstance::_CollectBarrierData(
 	for (const RenderGraph::BarrierPlan& plan : inBarrierPlans)
 	{
 		const bool handoff = !plan.external && plan.before != INVALID_INDEX && plan.after != INVALID_INDEX &&
-			m_buildResult.GetPass(plan.before).queue != m_buildResult.GetPass(plan.after).queue;
+			m_buildResult->GetPass(plan.before).queue != m_buildResult->GetPass(plan.after).queue;
 		if (handoff != (inMode != BarrierCommandMode::NORMAL))
 		{
 			continue;
@@ -954,8 +954,8 @@ void RenderGraphInstance::_CollectBarrierData(
 		{
 			// Both native internal resource paths use exclusive sharing. External
 			// resources, including concurrent images, keep caller-managed ownership.
-			const uint32_t beforeFamily = _GetQueueFamily(m_buildResult.GetPass(plan.before).queue);
-			const uint32_t afterFamily = _GetQueueFamily(m_buildResult.GetPass(plan.after).queue);
+			const uint32_t beforeFamily = _GetQueueFamily(m_buildResult->GetPass(plan.before).queue);
+			const uint32_t afterFamily = _GetQueueFamily(m_buildResult->GetPass(plan.after).queue);
 			if (beforeFamily != afterFamily)
 			{
 				srcFamily = beforeFamily;
@@ -975,19 +975,19 @@ void RenderGraphInstance::_CollectBarrierData(
 			if (plan.resourceType == RenderGraph::ResourceType::BUFFER)
 			{
 				const ExternalBufferInfo& info = m_externalBufferInfos.at(plan.buffer).value();
-				masks = m_buildResult.GetBarrierMasks(plan, entering ? info.enteringStage : info.leavingStage,
+				masks = m_buildResult->GetBarrierMasks(plan, entering ? info.enteringStage : info.leavingStage,
 					entering ? info.enteringAccess : info.leavingAccess);
 			}
 			else
 			{
 				const ExternalImageInfo& info = m_externalImageInfos.at(plan.image).value();
-				masks = m_buildResult.GetBarrierMasks(plan, entering ? info.enteringStage : info.leavingStage,
+				masks = m_buildResult->GetBarrierMasks(plan, entering ? info.enteringStage : info.leavingStage,
 					entering ? info.enteringAccess : info.leavingAccess, entering ? info.enteringLayout : info.leavingLayout);
 			}
 		}
 		else
 		{
-			masks = m_buildResult.GetBarrierMasks(plan);
+			masks = m_buildResult->GetBarrierMasks(plan);
 		}
 
 		if (ownershipTransfer && inMode == BarrierCommandMode::QUEUE_RELEASE)
@@ -1018,7 +1018,7 @@ void RenderGraphInstance::_CollectBarrierData(
 		{
 			CHECK_TRUE(plan.image < m_images.size() && m_images[plan.image] != nullptr, "Render graph barrier image is not available!");
 			const RenderGraph::ImageSubresourceRange barrierRange =
-				m_buildResult.GetImageInfo(plan.image).NormalizeSubresourceRange(plan.subresourceRange);
+				m_buildResult->GetImageInfo(plan.image).NormalizeSubresourceRange(plan.subresourceRange);
 			if (!ownershipTransfer)
 			{
 				// Include the hazards' availability scopes in the cell's transition.
@@ -1153,9 +1153,9 @@ auto RenderGraphInstance::_BuildExternalDependencyBindings() const -> std::vecto
 		funcBindDependency(inReleaseDependency, inQueue, funcGetLastSubmit(inBoundary, inQueue), false);
 	};
 
-	for (BufferIndex index = 0; index < m_buildResult.GetBufferCount(); ++index)
+	for (BufferIndex index = 0; index < m_buildResult->GetBufferCount(); ++index)
 	{
-		const RenderGraph::BufferInfo& graphInfo = m_buildResult.GetBufferInfo(index);
+		const RenderGraph::BufferInfo& graphInfo = m_buildResult->GetBufferInfo(index);
 		if (!graphInfo.m_external)
 		{
 			continue;
@@ -1164,13 +1164,13 @@ auto RenderGraphInstance::_BuildExternalDependencyBindings() const -> std::vecto
 		const ExternalBufferInfo& externalInfo = m_externalBufferInfos[index].value();
 		funcBindExternalResource(
 			graphInfo.m_externalAccessQueue,
-			m_buildResult.GetBufferSubmitBoundary(index),
+			m_buildResult->GetBufferSubmitBoundary(index),
 			externalInfo.pAcquireDependency,
 			externalInfo.pReleaseDependency);
 	}
-	for (ImageIndex index = 0; index < m_buildResult.GetImageCount(); ++index)
+	for (ImageIndex index = 0; index < m_buildResult->GetImageCount(); ++index)
 	{
-		const RenderGraph::ImageInfo& graphInfo = m_buildResult.GetImageInfo(index);
+		const RenderGraph::ImageInfo& graphInfo = m_buildResult->GetImageInfo(index);
 		if (!graphInfo.m_external)
 		{
 			continue;
@@ -1179,7 +1179,7 @@ auto RenderGraphInstance::_BuildExternalDependencyBindings() const -> std::vecto
 		const ExternalImageInfo& externalInfo = m_externalImageInfos[index].value();
 		funcBindExternalResource(
 			graphInfo.m_externalAccessQueue,
-			m_buildResult.GetImageSubmitBoundary(index),
+			m_buildResult->GetImageSubmitBoundary(index),
 			externalInfo.pAcquireDependency,
 			externalInfo.pReleaseDependency);
 	}
@@ -1192,7 +1192,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 	CHECK_TRUE(inExecuteInfo.m_deviceContext != nullptr, "Render graph execution requires a device context!");
 	DeviceContext& context = *inExecuteInfo.m_deviceContext;
 	CHECK_TRUE(context.HasActiveFrame(), "Render graph execution requires an active frame!");
-	const RenderGraph::SubmitBoundary& graphBoundary = m_buildResult.GetGraphSubmitBoundary();
+	const RenderGraph::SubmitBoundary& graphBoundary = m_buildResult->GetGraphSubmitBoundary();
 	const bool usesGraphicsQueue = graphBoundary.lastGraphicsSubmit != INVALID_INDEX;
 	const bool usesComputeQueue = graphBoundary.lastComputeSubmit != INVALID_INDEX;
 	CHECK_TRUE(!usesGraphicsQueue || !context.HasPendingRecordings(QueueFamilyType::GRAPHICS),
@@ -1216,7 +1216,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 	_ApplyExternalResources(inExecuteInfo);
 	_BindExternalResources();
 
-	const size_t queueSubmitCount = static_cast<size_t>(m_buildResult.GetSubmitBatchCount()) * 2;
+	const size_t queueSubmitCount = static_cast<size_t>(m_buildResult->GetSubmitBatchCount()) * 2;
 	std::vector<std::vector<QueueDependency*>> externalWaits(queueSubmitCount);
 	std::vector<std::vector<QueueDependency*>> externalSignals(queueSubmitCount);
 	const std::vector<ExternalDependencyBinding> externalDependencyBindings =

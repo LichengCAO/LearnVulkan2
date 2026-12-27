@@ -49,7 +49,7 @@ struct RenderGraphTestProbe
 	static auto GetGraphicsGroups(const RenderGraph& inGraph) -> std::vector<GraphicsGroupSummary>
 	{
 		std::vector<GraphicsGroupSummary> summaries;
-		for (const RenderGraph::SubmitBatch& submitBatch : inGraph.m_buildResult.submitBatches)
+		for (const RenderGraph::SubmitBatch& submitBatch : inGraph.m_buildResult->submitBatches)
 		{
 			for (const RenderGraph::SubmitBatch::PassGroupPlan& group : submitBatch.graphicsGroups)
 			{
@@ -57,7 +57,7 @@ struct RenderGraphTestProbe
 				summary.managedRenderPass = group.managedRenderPass;
 				for (RenderGraph::PassIndex passIndex : group.passes)
 				{
-					summary.passes.push_back(inGraph.m_buildResult.GetPass(passIndex).name);
+					summary.passes.push_back(inGraph.m_buildResult->GetPass(passIndex).name);
 				}
 				if (group.renderPassPlan.has_value())
 				{
@@ -81,15 +81,15 @@ struct RenderGraphTestProbe
 
 	static auto GetBuiltImageUsage(const RenderGraph& inGraph, const std::string& inName) -> VkImageUsageFlags
 	{
-		return inGraph.m_buildResult.GetImageInfo(inGraph.m_buildResult.GetImageIndex(inName)).m_usage;
+		return inGraph.m_buildResult->GetImageInfo(inGraph.m_buildResult->GetImageIndex(inName)).m_usage;
 	}
 
 	static auto GetManagedSubpassPlan(
 		const RenderGraph& inGraph,
 		const std::string& inPassName) -> RenderGraph::SubmitBatch::ManagedSubpassPlan
 	{
-		const RenderGraph::PassIndex passIndex = inGraph.m_buildResult.GetPassIndex(inPassName);
-		for (const RenderGraph::SubmitBatch& submitBatch : inGraph.m_buildResult.submitBatches)
+		const RenderGraph::PassIndex passIndex = inGraph.m_buildResult->GetPassIndex(inPassName);
+		for (const RenderGraph::SubmitBatch& submitBatch : inGraph.m_buildResult->submitBatches)
 		{
 			for (const RenderGraph::SubmitBatch::PassGroupPlan& group : submitBatch.graphicsGroups)
 			{
@@ -145,7 +145,7 @@ struct RenderGraphTestProbe
 		graph.AddPass("opaque", graphicsPass);
 		graph.Build();
 
-		RenderGraphInstance instance(graph);
+		RenderGraphInstance instance(graph.GetBuildResult());
 		RenderGraphInstance::PassInfo passInfo;
 		passInfo.SetProcess([](RenderGraphInstance::ExecutionContext& inContext)
 		{
@@ -162,7 +162,7 @@ struct RenderGraphTestProbe
 		executeInfo.SetUpPass("opaque", passInfo);
 		instance._ApplyPasses(executeInfo);
 		CommandBuffer commands;
-		instance._AppendPassCommands(graph.m_buildResult.GetPassIndex("opaque"), commands);
+		instance._AppendPassCommands(graph.m_buildResult->GetPassIndex("opaque"), commands);
 		return commands.m_commands.size() == 2 &&
 			dynamic_cast<const BeginRenderPassCommand*>(commands.m_commands[0]) != nullptr &&
 			dynamic_cast<const EndRenderPassCommand*>(commands.m_commands[1]) != nullptr;
@@ -215,7 +215,7 @@ struct RenderGraphTestProbe
 		executeInfo.SetUpExternalBuffer("a", bufferA);
 		executeInfo.SetUpExternalBuffer("b", bufferB);
 
-		RenderGraphInstance instance(graph);
+		RenderGraphInstance instance(graph.GetBuildResult());
 		instance._ApplyExternalResources(executeInfo);
 		const std::vector<RenderGraphInstance::ExternalDependencyBinding> bindings =
 			instance._BuildExternalDependencyBindings();
@@ -230,9 +230,9 @@ struct RenderGraphTestProbe
 	{
 		std::vector<std::string> names;
 
-		for (uint32_t submitIndex = 0; submitIndex < inGraph.m_buildResult.GetSubmitBatchCount(); ++submitIndex)
+		for (uint32_t submitIndex = 0; submitIndex < inGraph.m_buildResult->GetSubmitBatchCount(); ++submitIndex)
 		{
-			const RenderGraph::SubmitBatch& submitBatch = inGraph.m_buildResult.GetSubmitBatch(submitIndex);
+			const RenderGraph::SubmitBatch& submitBatch = inGraph.m_buildResult->GetSubmitBatch(submitIndex);
 			auto funcCollectGroupNames = [&](const std::vector<RenderGraph::SubmitBatch::PassGroupPlan>& inGroups)
 			{
 				for (const RenderGraph::SubmitBatch::PassGroupPlan& group : inGroups)
@@ -268,11 +268,11 @@ struct RenderGraphTestProbe
 	static auto SummarizeCrossQueueBuild(const RenderGraph& inGraph) -> CrossQueueBuildSummary
 	{
 		CrossQueueBuildSummary summary;
-		summary.submitBatchCount = static_cast<uint32_t>(inGraph.m_buildResult.GetSubmitBatchCount());
+		summary.submitBatchCount = static_cast<uint32_t>(inGraph.m_buildResult->GetSubmitBatchCount());
 
-		for (uint32_t submitIndex = 0; submitIndex < inGraph.m_buildResult.GetSubmitBatchCount(); ++submitIndex)
+		for (uint32_t submitIndex = 0; submitIndex < inGraph.m_buildResult->GetSubmitBatchCount(); ++submitIndex)
 		{
-			const RenderGraph::SubmitBatch& submitBatch = inGraph.m_buildResult.GetSubmitBatch(submitIndex);
+			const RenderGraph::SubmitBatch& submitBatch = inGraph.m_buildResult->GetSubmitBatch(submitIndex);
 			for (const RenderGraph::SubmitBatch::PassGroupPlan& group : submitBatch.graphicsGroups)
 			{
 				summary.graphicsReleaseBarrierCount += static_cast<uint32_t>(group.queueReleaseBarriers.size());
@@ -309,22 +309,22 @@ struct RenderGraphTestProbe
 
 	static auto GetBuiltBufferIndex(const RenderGraph& inGraph, const std::string& inName) -> RenderGraph::BufferIndex
 	{
-		return inGraph.m_buildResult.GetBufferIndex(inName);
+		return inGraph.m_buildResult->GetBufferIndex(inName);
 	}
 
 	static auto GetBuiltImageIndex(const RenderGraph& inGraph, const std::string& inName) -> RenderGraph::ImageIndex
 	{
-		return inGraph.m_buildResult.GetImageIndex(inName);
+		return inGraph.m_buildResult->GetImageIndex(inName);
 	}
 
 	static auto GetBuiltBufferCount(const RenderGraph& inGraph) -> size_t
 	{
-		return inGraph.m_buildResult.GetBufferCount();
+		return inGraph.m_buildResult->GetBufferCount();
 	}
 
 	static auto GetBuiltImageCount(const RenderGraph& inGraph) -> size_t
 	{
-		return inGraph.m_buildResult.GetImageCount();
+		return inGraph.m_buildResult->GetImageCount();
 	}
 
 	static auto GetInputBufferUsageIndex(
@@ -364,7 +364,7 @@ struct RenderGraphTestProbe
 		const std::string& inPassName,
 		const std::string& inBufferName) -> RenderGraph::BufferIndex
 	{
-		const RenderGraph::PassRecord& pass = inGraph.m_buildResult.GetPass(inGraph.m_buildResult.GetPassIndex(inPassName));
+		const RenderGraph::PassRecord& pass = inGraph.m_buildResult->GetPass(inGraph.m_buildResult->GetPassIndex(inPassName));
 		for (const RenderGraph::BufferUsage& usage : pass.bufferUsages)
 		{
 			if (usage.buffer == inBufferName)
@@ -380,7 +380,7 @@ struct RenderGraphTestProbe
 		const std::string& inPassName,
 		const std::string& inImageName) -> RenderGraph::ImageIndex
 	{
-		const RenderGraph::PassRecord& pass = inGraph.m_buildResult.GetPass(inGraph.m_buildResult.GetPassIndex(inPassName));
+		const RenderGraph::PassRecord& pass = inGraph.m_buildResult->GetPass(inGraph.m_buildResult->GetPassIndex(inPassName));
 		for (const RenderGraph::ImageUsage& usage : pass.imageUsages)
 		{
 			if (usage.image == inImageName)
@@ -400,10 +400,10 @@ struct RenderGraphTestProbe
 		const RenderGraph& inGraph,
 		const std::string& inName) -> std::optional<RenderGraph::ImageSubresourceRange>
 	{
-		const RenderGraph::ImageIndex imageIndex = inGraph.m_buildResult.GetImageIndex(inName);
-		for (uint32_t submitIndex = 0; submitIndex < inGraph.m_buildResult.GetSubmitBatchCount(); ++submitIndex)
+		const RenderGraph::ImageIndex imageIndex = inGraph.m_buildResult->GetImageIndex(inName);
+		for (uint32_t submitIndex = 0; submitIndex < inGraph.m_buildResult->GetSubmitBatchCount(); ++submitIndex)
 		{
-			const RenderGraph::SubmitBatch& submitBatch = inGraph.m_buildResult.GetSubmitBatch(submitIndex);
+			const RenderGraph::SubmitBatch& submitBatch = inGraph.m_buildResult->GetSubmitBatch(submitIndex);
 			auto funcFindInGroups = [&](const std::vector<RenderGraph::SubmitBatch::PassGroupPlan>& inGroups) -> std::optional<RenderGraph::ImageSubresourceRange>
 			{
 				for (const RenderGraph::SubmitBatch::PassGroupPlan& group : inGroups)
@@ -586,12 +586,12 @@ namespace
 		addWriter("task", VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
 		addWriter("vertex", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
 
-		const auto& plan = graph.Build();
+		const auto plan = graph.Build();
 		std::vector<std::string> names;
-		for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
-			for (const auto& group : plan.GetSubmitBatch(i).graphicsGroups)
+		for (uint32_t i = 0; i < plan->GetSubmitBatchCount(); ++i)
+			for (const auto& group : plan->GetSubmitBatch(i).graphicsGroups)
 				for (const auto pass : group.passes)
-					names.push_back(plan.GetPass(pass).name);
+					names.push_back(plan->GetPass(pass).name);
 		const std::vector<std::string> expected{ "vertex", "task", "mesh", "fragment" };
 		CHECK_TRUE(names == expected, "Ready graphics passes must consider task and mesh before fragment!");
 	}
@@ -621,6 +621,43 @@ namespace
 		CHECK_TRUE(false, "Expected exception was not thrown!");
 	}
 
+	void TestRenderGraphBuildSnapshotsOutliveSource()
+	{
+		const auto original = []
+		{
+			RenderGraph graph;
+			RenderGraph::GraphicsPassInfo graphics;
+			graphics.SetNeverCull();
+			graph.AddPass("graphics", graphics);
+			const auto snapshot = graph.Build();
+			CHECK_TRUE(graph.Build() == snapshot && graph.GetBuildResult() == snapshot,
+				"Repeated Build calls must share one snapshot until the source graph changes!");
+
+			RenderGraph::ComputePassInfo compute;
+			compute.SetNeverCull();
+			graph.AddPass("compute", compute);
+			ExpectThrows([&] { (void)graph.GetBuildResult(); }, "must be built");
+			CHECK_TRUE(snapshot->GetPassCount() == 1, "Editing the graph must preserve earlier snapshots!");
+
+			const auto rebuilt = graph.Build();
+			CHECK_TRUE(rebuilt->GetPassCount() == 2 &&
+				rebuilt->GetPass(rebuilt->GetPassIndex("compute")).name == "compute",
+				"Rebuilding must capture the edited graph!");
+
+			graph.AddExtraPassDependency("graphics", "compute");
+			graph.AddExtraPassDependency("compute", "graphics");
+			ExpectThrows([&] { (void)graph.Build(); }, "dependency cycle");
+			ExpectThrows([&] { (void)graph.GetBuildResult(); }, "must be built");
+			CHECK_TRUE(rebuilt->GetPassCount() == 2, "A failed rebuild must preserve the prior snapshot!");
+			return snapshot;
+		}();
+
+		CHECK_TRUE(original->GetPassCount() == 1 &&
+			original->GetPass(original->GetPassIndex("graphics")).name == "graphics" &&
+			original->GetGraphSubmitBoundary().lastComputeSubmit == RenderGraph::INVALID_INDEX,
+			"The original schedule must survive rebuilding and destroying its source graph!");
+	}
+
 	void CheckRenderGraphBufferBarriers(VkPipelineStageFlags2 stages, VkPipelineStageFlags expectedStages)
 	{
 		RenderGraph graph;
@@ -631,15 +668,15 @@ namespace
 		pass.AddDescriptorStorageBuffer("data", stages);
 		graph.AddPass("write", pass);
 
-		const auto& plan = graph.Build();
-		const auto writer = plan.GetPassIndex("write");
-		const auto data = plan.GetBufferIndex("data");
-		const auto state = plan.GetBufferAccessState(writer, data);
+		const auto plan = graph.Build();
+		const auto writer = plan->GetPassIndex("write");
+		const auto data = plan->GetBufferIndex("data");
+		const auto state = plan->GetBufferAccessState(writer, data);
 		CHECK_TRUE(state.stage == stages && state.reads && state.writes &&
 			state.access == (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
 			"Storage buffer usage must retain its exact shader stages and access!");
 
-		const auto& group = plan.GetSubmitBatch(0).graphicsGroups.at(0);
+		const auto& group = plan->GetSubmitBatch(0).graphicsGroups.at(0);
 		CHECK_TRUE(group.prologueBarriers.size() == 1 && group.epilogueBarriers.size() == 1);
 		const auto& before = group.prologueBarriers.front();
 		const auto& after = group.epilogueBarriers.front();
@@ -648,19 +685,19 @@ namespace
 		CHECK_TRUE(after.external && after.buffer == data && after.before == writer &&
 			after.after == RenderGraph::INVALID_INDEX);
 
-		const auto emptyEnter = plan.GetBarrierMasks(before);
-		const auto emptyLeave = plan.GetBarrierMasks(after);
+		const auto emptyEnter = plan->GetBarrierMasks(before);
+		const auto emptyLeave = plan->GetBarrierMasks(after);
 		CHECK_TRUE(emptyEnter.srcStageMask == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT && emptyEnter.srcAccessMask == 0);
 		CHECK_TRUE(emptyLeave.dstStageMask == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT && emptyLeave.dstAccessMask == 0);
-		ExpectThrows([&] { plan.GetBarrierMasks(before, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT); },
+		ExpectThrows([&] { plan->GetBarrierMasks(before, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT); },
 			"External access requires a pipeline stage");
 		ExpectThrows([&]
 		{
-			plan.GetBarrierMasks(after, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | (VkAccessFlags2{1} << 63));
+			plan->GetBarrierMasks(after, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | (VkAccessFlags2{1} << 63));
 		}, "Unsupported render graph access");
 
-		const auto enter = plan.GetBarrierMasks(before, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-		const auto leave = plan.GetBarrierMasks(after, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+		const auto enter = plan->GetBarrierMasks(before, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+		const auto leave = plan->GetBarrierMasks(after, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 		constexpr VkAccessFlags storage = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 		CHECK_TRUE(enter.srcStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT && enter.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT &&
 			enter.dstStageMask == expectedStages && enter.dstAccessMask == storage,
@@ -670,9 +707,9 @@ namespace
 			"Leaving barrier lost shader or transfer synchronization!");
 
 #if defined(VK_KHR_acceleration_structure)
-		const auto build = plan.GetBarrierMasks(before, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+		const auto build = plan->GetBarrierMasks(before, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
 			VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
-		const auto read = plan.GetBarrierMasks(after, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+		const auto read = plan->GetBarrierMasks(after, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
 			VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 		CHECK_TRUE(build.srcStageMask == VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR &&
 			build.srcAccessMask == VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR && build.dstStageMask == expectedStages,
@@ -723,14 +760,14 @@ namespace
 #endif
 		graph.AddPass("consume", reader);
 
-		const auto& plan = graph.Build();
-		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
-		const auto initial = plan.GetBarrierMasks(groups.at(0).prologueBarriers.at(0));
+		const auto plan = graph.Build();
+		const auto& groups = plan->GetSubmitBatch(0).graphicsGroups;
+		const auto initial = plan->GetBarrierMasks(groups.at(0).prologueBarriers.at(0));
 		CHECK_TRUE(initial.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && initial.newLayout == VK_IMAGE_LAYOUT_GENERAL &&
 			initial.srcStageMask == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT && initial.srcAccessMask == 0);
 		const auto& edge = groups.at(1).prologueBarriers.at(0);
-		CHECK_TRUE(edge.before == plan.GetPassIndex("produce") && edge.after == plan.GetPassIndex("consume"));
-		const auto read = plan.GetBarrierMasks(edge);
+		CHECK_TRUE(edge.before == plan->GetPassIndex("produce") && edge.after == plan->GetPassIndex("consume"));
+		const auto read = plan->GetBarrierMasks(edge);
 		CHECK_TRUE(read.srcStageMask == VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT && read.dstStageMask == readStage &&
 			read.srcAccessMask == (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) &&
 			read.dstAccessMask == VK_ACCESS_SHADER_READ_BIT && read.oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
@@ -767,11 +804,11 @@ namespace
 		graph.AddExtraPassDependency("read_vertex", "read_fragment");
 		graph.AddPass("overwrite", writer);
 
-		const auto& plan = graph.Build();
-		const auto color = plan.GetImageIndex("color");
+		const auto plan = graph.Build();
+		const auto color = plan->GetImageIndex("color");
 		const std::vector expectedPasses{
-			plan.GetPassIndex("write"), plan.GetPassIndex("read_vertex"),
-			plan.GetPassIndex("read_fragment"), plan.GetPassIndex("overwrite")
+			plan->GetPassIndex("write"), plan->GetPassIndex("read_vertex"),
+			plan->GetPassIndex("read_fragment"), plan->GetPassIndex("overwrite")
 		};
 		const std::vector<VkImageLayout> expectedLayouts{
 			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -779,9 +816,9 @@ namespace
 		};
 		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 		size_t passCount = 0;
-		for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
+		for (uint32_t i = 0; i < plan->GetSubmitBatchCount(); ++i)
 		{
-			for (const auto& group : plan.GetSubmitBatch(i).graphicsGroups)
+			for (const auto& group : plan->GetSubmitBatch(i).graphicsGroups)
 			{
 				CHECK_TRUE(group.passes.size() == 1 && group.passes.front() == expectedPasses.at(passCount),
 					"Both readers must run between the initial write and overwrite!");
@@ -790,7 +827,7 @@ namespace
 					CHECK_TRUE(barrier.image != color || barrier.subresourceRange == cell,
 						"Other mips and layers must stay untouched!");
 				}
-				const auto scopes = RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, group, color, cell, layout);
+				const auto scopes = RenderGraphTestProbe::ReplayImagePrologueBarriers(*plan, group, color, cell, layout);
 				CHECK_TRUE(layout == expectedLayouts.at(passCount), "Each pass must see the layout its image usage requires!");
 				if (passCount == 1)
 				{
@@ -870,20 +907,20 @@ namespace
 			addWriter("write_unused_mip", {0, 2});
 			addWriter("write_unused_layer", {1, 1});
 
-			const auto& plan = graph.Build();
-			const auto color = plan.GetImageIndex("color");
-			const auto reader = plan.GetPassIndex("read");
-			const auto firstMipWriter = plan.GetPassIndex("write_first_mips");
-			const auto lastMipWriter = plan.GetPassIndex("write_last_mip");
-			const auto secondLayerWriter = plan.GetPassIndex("write_second_layer");
-			CHECK_TRUE(plan.GetPass(reader).imageUsages.at(0).subresourceRange == expectedReadRange,
+			const auto plan = graph.Build();
+			const auto color = plan->GetImageIndex("color");
+			const auto reader = plan->GetPassIndex("read");
+			const auto firstMipWriter = plan->GetPassIndex("write_first_mips");
+			const auto lastMipWriter = plan->GetPassIndex("write_last_mip");
+			const auto secondLayerWriter = plan->GetPassIndex("write_second_layer");
+			CHECK_TRUE(plan->GetPass(reader).imageUsages.at(0).subresourceRange == expectedReadRange,
 				"Image access must keep the bases and use concrete counts for the remaining mip levels and layers!");
-			const auto state = plan.GetImageAccessState(reader, color, readRange);
+			const auto state = plan->GetImageAccessState(reader, color, readRange);
 			CHECK_TRUE(state.reads && !state.writes && state.access == VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
 				"State queries must accept the same count modes as pass declarations!");
 			auto invalidQuery = readRange;
 			invalidQuery.levelCount = expectedReadRange.levelCount + 1;
-			ExpectThrows([&] { plan.GetImageAccessState(reader, color, invalidQuery); },
+			ExpectThrows([&] { plan->GetImageAccessState(reader, color, invalidQuery); },
 				"subresource mip range is out of bounds");
 
 			std::array cells{
@@ -895,9 +932,9 @@ namespace
 				ExpectedCell{{3, 3}, secondLayerWriter},
 			};
 			std::vector<uint32_t> scheduledPasses;
-			for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
+			for (uint32_t i = 0; i < plan->GetSubmitBatchCount(); ++i)
 			{
-				plan.GetSubmitBatch(i).ForEachGroup([&](const auto& group)
+				plan->GetSubmitBatch(i).ForEachGroup([&](const auto& group)
 				{
 					scheduledPasses.insert(scheduledPasses.end(), group.passes.begin(), group.passes.end());
 					for (const auto& barrier : group.prologueBarriers)
@@ -918,7 +955,7 @@ namespace
 						{
 							CHECK_TRUE(barrier.before == cell->writer && barrier.after == reader && !cell->hasReadBarrier,
 								"Each cell must have one read barrier from its own writer!");
-							const auto masks = plan.GetBarrierMasks(barrier);
+							const auto masks = plan->GetBarrierMasks(barrier);
 							CHECK_TRUE(masks.oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
 								masks.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 								"The sampled barrier must transition its cell from GENERAL to SHADER_READ_ONLY_OPTIMAL!");
@@ -932,7 +969,7 @@ namespace
 			const std::vector<uint32_t> expectedDependency{reader};
 			for (const auto writer : {firstMipWriter, lastMipWriter, secondLayerWriter})
 			{
-				CHECK_TRUE(plan.GetPass(writer).adjacency == expectedDependency &&
+				CHECK_TRUE(plan->GetPass(writer).adjacency == expectedDependency &&
 					std::count(scheduledPasses.begin(), scheduledPasses.end(), writer) == 1,
 					"Each writer of selected mip/layer cells must run once before the sampled reader!");
 			}
@@ -1023,19 +1060,19 @@ namespace
 		pass.AddStorageImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
 		graph.AddPass("write", pass);
 
-		const auto& plan = graph.Build();
-		const auto& group = plan.GetSubmitBatch(0).graphicsGroups.at(0);
+		const auto plan = graph.Build();
+		const auto& group = plan->GetSubmitBatch(0).graphicsGroups.at(0);
 		const auto& edge = group.epilogueBarriers.at(0);
-		const auto enter = plan.GetBarrierMasks(group.prologueBarriers.at(0));
+		const auto enter = plan->GetBarrierMasks(group.prologueBarriers.at(0));
 		CHECK_TRUE(enter.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && enter.newLayout == VK_IMAGE_LAYOUT_GENERAL);
-		ExpectThrows([&] { plan.GetBarrierMasks(edge); }, "Invalid external image leaving layout");
-		ExpectThrows([&] { plan.GetBarrierMasks(edge, 0, 0, VK_IMAGE_LAYOUT_PREINITIALIZED); },
+		ExpectThrows([&] { plan->GetBarrierMasks(edge); }, "Invalid external image leaving layout");
+		ExpectThrows([&] { plan->GetBarrierMasks(edge, 0, 0, VK_IMAGE_LAYOUT_PREINITIALIZED); },
 			"Invalid external image leaving layout");
 #if defined(VK_EXT_zero_initialize_device_memory)
-		ExpectThrows([&] { plan.GetBarrierMasks(edge, 0, 0, VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT); },
+		ExpectThrows([&] { plan->GetBarrierMasks(edge, 0, 0, VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT); },
 			"Invalid external image leaving layout");
 #endif
-		const auto leave = plan.GetBarrierMasks(edge, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+		const auto leave = plan->GetBarrierMasks(edge, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
 			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		CHECK_TRUE(leave.oldLayout == VK_IMAGE_LAYOUT_GENERAL && leave.newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
 			leave.dstStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT && leave.dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT);
@@ -1057,14 +1094,14 @@ namespace
 		fragment.AddSampledImage("input", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
 		graph.AddPass("read_fragment", fragment);
 
-		const auto& plan = graph.Build();
-		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
+		const auto plan = graph.Build();
+		const auto& groups = plan->GetSubmitBatch(0).graphicsGroups;
 		CHECK_TRUE(groups.size() == 2, "Both external image readers must be scheduled!");
 		CHECK_TRUE(groups.front().prologueBarriers.size() == 1 && groups.back().epilogueBarriers.size() == 1,
 			"Duplicate reads of one subresource must still have a single entering and leaving transition!");
 		constexpr VkPipelineStageFlags readStages =
 			VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-		const auto enter = plan.GetBarrierMasks(groups.front().prologueBarriers.front(),
+		const auto enter = plan->GetBarrierMasks(groups.front().prologueBarriers.front(),
 			VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 		CHECK_TRUE(enter.oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
 			enter.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
@@ -1072,7 +1109,7 @@ namespace
 			(enter.dstStageMask & readStages) == readStages && (enter.dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0,
 			"The external transfer write must be visible to both reader stages after one transition!");
 
-		const auto leave = plan.GetBarrierMasks(groups.back().epilogueBarriers.front(),
+		const auto leave = plan->GetBarrierMasks(groups.back().epilogueBarriers.front(),
 			VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		CHECK_TRUE(leave.oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
 			leave.newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
@@ -1104,17 +1141,17 @@ namespace
 			fragment.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, AccessMode::Read);
 			graph.AddPass("read_fragment", fragment);
 
-			const auto& plan = graph.Build();
-			const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
+			const auto plan = graph.Build();
+			const auto& groups = plan->GetSubmitBatch(0).graphicsGroups;
 			if (!addWriter)
 			{
-				const auto enter = plan.GetBarrierMasks(groups.front().prologueBarriers.at(0),
+				const auto enter = plan->GetBarrierMasks(groups.front().prologueBarriers.at(0),
 					VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 				CHECK_TRUE(enter.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT &&
 					enter.dstStageMask == readers && enter.dstAccessMask == VK_ACCESS_SHADER_READ_BIT,
 					"The entering storage buffer barrier must make an external write visible to both reader stages!");
 			}
-			const auto leave = plan.GetBarrierMasks(groups.back().epilogueBarriers.at(0),
+			const auto leave = plan->GetBarrierMasks(groups.back().epilogueBarriers.at(0),
 				VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 			CHECK_TRUE((leave.srcStageMask & readers) == readers,
 				"The leaving storage buffer barrier must include both reader stages!");
@@ -1141,15 +1178,15 @@ namespace
 		writer.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT, AccessMode::Write);
 		graph.AddPass("overwrite", writer);
 
-		const auto& plan = graph.Build();
-		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
-		const auto enter = plan.GetBarrierMasks(groups.at(0).prologueBarriers.at(0),
+		const auto plan = graph.Build();
+		const auto& groups = plan->GetSubmitBatch(0).graphicsGroups;
+		const auto enter = plan->GetBarrierMasks(groups.at(0).prologueBarriers.at(0),
 			VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 		CHECK_TRUE(enter.srcStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT && enter.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT &&
 			enter.dstStageMask == (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT) &&
 			enter.dstAccessMask == (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT),
 			"The entering barrier must synchronize an external storage buffer write with both the reader and the overwrite!");
-		const auto war = plan.GetBarrierMasks(groups.at(1).prologueBarriers.at(0));
+		const auto war = plan->GetBarrierMasks(groups.at(1).prologueBarriers.at(0));
 		CHECK_TRUE(war.srcStageMask == VK_PIPELINE_STAGE_VERTEX_SHADER_BIT && war.dstStageMask == VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT &&
 			war.srcAccessMask == 0 && war.dstAccessMask == 0, "The in-graph overwrite only needs an execution dependency on the reader!");
 	}
@@ -1167,13 +1204,13 @@ namespace
 		writer.AddDescriptorStorageBuffer("data", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
 		graph.AddPass("overwrite", writer);
 
-		const auto& plan = graph.Build();
-		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
-		const auto enter = plan.GetBarrierMasks(groups.at(0).prologueBarriers.at(0));
+		const auto plan = graph.Build();
+		const auto& groups = plan->GetSubmitBatch(0).graphicsGroups;
+		const auto enter = plan->GetBarrierMasks(groups.at(0).prologueBarriers.at(0));
 		CHECK_TRUE(enter.dstAccessMask == VK_ACCESS_UNIFORM_READ_BIT);
 		const auto& edge = groups.at(1).prologueBarriers.at(0);
-		CHECK_TRUE(edge.before == plan.GetPassIndex("read") && edge.after == plan.GetPassIndex("overwrite"));
-		const auto war = plan.GetBarrierMasks(edge);
+		CHECK_TRUE(edge.before == plan->GetPassIndex("read") && edge.after == plan->GetPassIndex("overwrite"));
+		const auto war = plan->GetBarrierMasks(edge);
 		CHECK_TRUE(war.srcStageMask == VK_PIPELINE_STAGE_VERTEX_SHADER_BIT && war.dstStageMask == VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT &&
 			war.srcAccessMask == 0 && war.dstAccessMask == 0, "Write after read only needs an execution dependency!");
 	}
@@ -1198,7 +1235,7 @@ namespace
 			},
 			"already set up");
 
-		RenderGraphInstance instance(graph);
+		RenderGraphInstance instance(graph.GetBuildResult());
 		ExpectThrows([&] { instance.Execute(executeInfo); }, "Render graph execution requires a device context");
 		RenderGraphTestProbe::ApplyPasses(instance, executeInfo);
 
@@ -1317,8 +1354,8 @@ namespace
 		writePass.SetNeverCull();
 		graph.AddPass("write", writePass);
 
-		const auto& plan = graph.Build();
-		const auto state = plan.GetImageAccessState(plan.GetPassIndex("write"), plan.GetImageIndex("image"), {0, 0});
+		const auto plan = graph.Build();
+		const auto state = plan->GetImageAccessState(plan->GetPassIndex("write"), plan->GetImageIndex("image"), {0, 0});
 		CHECK_TRUE(state.reads && state.writes &&
 			state.access == (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
 			"The legacy storage image declaration with an empty range must default to read-write!");
@@ -1360,14 +1397,14 @@ namespace
 			graph.AddPass(use.name, pass);
 		}
 
-		const auto& plan = graph.Build();
-		const auto imageIndex = plan.GetImageIndex("image");
-		const auto bufferIndex = plan.GetBufferIndex("buffer");
+		const auto plan = graph.Build();
+		const auto imageIndex = plan->GetImageIndex("image");
+		const auto bufferIndex = plan->GetBufferIndex("buffer");
 		for (const auto& use : uses)
 		{
-			const auto pass = plan.GetPassIndex(use.name);
-			const auto imageState = plan.GetImageAccessState(pass, imageIndex, {0, 0});
-			const auto bufferState = plan.GetBufferAccessState(pass, bufferIndex);
+			const auto pass = plan->GetPassIndex(use.name);
+			const auto imageState = plan->GetImageAccessState(pass, imageIndex, {0, 0});
+			const auto bufferState = plan->GetBufferAccessState(pass, bufferIndex);
 			CHECK_TRUE(imageState.layout == VK_IMAGE_LAYOUT_GENERAL, "Every storage image mode must use GENERAL!");
 			for (const auto& state : {imageState, bufferState})
 			{
@@ -1380,12 +1417,12 @@ namespace
 		const auto names = RenderGraphTestProbe::GetScheduledPassNames(graph);
 		CHECK_TRUE(names.size() == 4 && names.front() == "initialize" && names.back() == "modify",
 			"Both readers must execute between the initializing and subsequent writes!");
-		const auto writer = plan.GetPassIndex("initialize");
-		const auto forwardRead = plan.GetPassIndex("read_forward");
-		const auto secondRead = plan.GetPassIndex("read_second");
+		const auto writer = plan->GetPassIndex("initialize");
+		const auto forwardRead = plan->GetPassIndex("read_forward");
+		const auto secondRead = plan->GetPassIndex("read_second");
 		VkPipelineStageFlags imageReadStages = 0;
 		VkPipelineStageFlags bufferReadStages = 0;
-		for (const auto& group : plan.GetSubmitBatch(0).graphicsGroups)
+		for (const auto& group : plan->GetSubmitBatch(0).graphicsGroups)
 		{
 			for (const auto& barrier : group.prologueBarriers)
 			{
@@ -1394,7 +1431,7 @@ namespace
 					"Read-only accesses in the same queue and layout need no barrier between them!");
 				if (barrier.before != writer || !toReader)
 					continue;
-				const auto masks = plan.GetBarrierMasks(barrier);
+				const auto masks = plan->GetBarrierMasks(barrier);
 				CHECK_TRUE(masks.srcAccessMask == VK_ACCESS_SHADER_WRITE_BIT && masks.dstAccessMask == VK_ACCESS_SHADER_READ_BIT,
 					"Storage writes must be made visible to storage readers with precise access masks!");
 				if (barrier.image == imageIndex)
@@ -1677,23 +1714,23 @@ namespace
 			reader.SetNeverCull();
 			graph.AddPass("compute_read", reader);
 
-			const auto& plan = graph.Build();
-			const auto shared = plan.GetBufferIndex("shared");
-			const auto computeReader = plan.GetPassIndex("compute_read");
+			const auto plan = graph.Build();
+			const auto shared = plan->GetBufferIndex("shared");
+			const auto computeReader = plan->GetPassIndex("compute_read");
 			bool writerScheduled = false;
 			bool graphicsReaderScheduled = false;
 			bool bufferReleased = false;
 			bool bufferReleasedEarly = false;
 			bool computeWaits = false;
 			bool computeAcquires = false;
-			for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
+			for (uint32_t i = 0; i < plan->GetSubmitBatchCount(); ++i)
 			{
-				const auto& batch = plan.GetSubmitBatch(i);
+				const auto& batch = plan->GetSubmitBatch(i);
 				for (const auto& group : batch.graphicsGroups)
 				{
 					for (const auto pass : group.passes)
 					{
-						const auto& name = plan.GetPass(pass).name;
+						const auto& name = plan->GetPass(pass).name;
 						writerScheduled |= name == "write";
 						if (name == "graphics_read")
 						{
@@ -1706,7 +1743,7 @@ namespace
 						if (barrier.buffer != shared)
 							continue;
 						CHECK_TRUE(writerScheduled, "Graphics must write the buffer before releasing it!");
-						const auto masks = plan.GetBarrierMasks(barrier);
+						const auto masks = plan->GetBarrierMasks(barrier);
 						CHECK_TRUE((masks.srcAccessMask & VK_ACCESS_SHADER_WRITE_BIT) != 0 &&
 							masks.dstAccessMask == VK_ACCESS_SHADER_READ_BIT,
 							"The handoff must make the storage write visible to the destination storage reader!");
@@ -1778,37 +1815,37 @@ namespace
 			outputPass.AddDescriptorStorageBuffer("output", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 			graph.AddPass("write_output", outputPass);
 
-			const auto& plan = graph.Build();
+			const auto plan = graph.Build();
 			std::vector<std::string> scheduled;
-			for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
-				plan.GetSubmitBatch(i).ForEachGroup([&](const auto& group)
+			for (uint32_t i = 0; i < plan->GetSubmitBatchCount(); ++i)
+				plan->GetSubmitBatch(i).ForEachGroup([&](const auto& group)
 				{
 					for (const auto pass : group.passes)
-						scheduled.push_back(plan.GetPass(pass).name);
+						scheduled.push_back(plan->GetPass(pass).name);
 				});
 			CHECK_TRUE(scheduled.size() == (keepScratchPass ? 2u : 1u) &&
 				std::ranges::find(scheduled, "write_output") != scheduled.end(), "The external output must be scheduled!");
 			CHECK_TRUE((std::ranges::find(scheduled, "write_scratch") != scheduled.end()) == keepScratchPass,
 				"Only the never-cull scratch writer must be scheduled!");
-			const auto& scratchRecord = plan.GetPass(plan.GetPassIndex("write_scratch"));
+			const auto& scratchRecord = plan->GetPass(plan->GetPassIndex("write_scratch"));
 			CHECK_TRUE(scratchRecord.name == "write_scratch" && scratchRecord.active == keepScratchPass &&
 				scratchRecord.bufferUsages.at(0).buffer == "scratch" &&
 				scratchRecord.imageUsages.at(0).image == "scratch_image",
 				"The scratch pass and its named resource declarations must remain available for diagnostics!");
 
-			const auto outputIndex = plan.GetBufferIndex("output");
-			CHECK_TRUE(!plan.GetBufferSubmitBoundary(outputIndex).IsEmpty(),
+			const auto outputIndex = plan->GetBufferIndex("output");
+			CHECK_TRUE(!plan->GetBufferSubmitBoundary(outputIndex).IsEmpty(),
 				"The external output must have a live submit boundary!");
-			CHECK_TRUE(plan.GetBufferCount() == (keepScratchPass ? 2u : 1u) &&
-				plan.GetImageCount() == (keepScratchPass ? 1u : 0u),
+			CHECK_TRUE(plan->GetBufferCount() == (keepScratchPass ? 2u : 1u) &&
+				plan->GetImageCount() == (keepScratchPass ? 1u : 0u),
 				"The physical plan must contain only resources used by scheduled passes!");
-			ExpectThrows([&] { plan.GetBufferIndex("missing"); }, "buffer name is not registered");
-			ExpectThrows([&] { plan.GetImageIndex("missing"); }, "image name is not registered");
+			ExpectThrows([&] { plan->GetBufferIndex("missing"); }, "buffer name is not registered");
+			ExpectThrows([&] { plan->GetImageIndex("missing"); }, "image name is not registered");
 			if (keepScratchPass)
 			{
-				const auto scratchIndex = plan.GetBufferIndex("scratch");
-				CHECK_TRUE(scratchIndex < plan.GetBufferCount() && scratchIndex != outputIndex &&
-					plan.GetImageIndex("scratch_image") < plan.GetImageCount(),
+				const auto scratchIndex = plan->GetBufferIndex("scratch");
+				CHECK_TRUE(scratchIndex < plan->GetBufferCount() && scratchIndex != outputIndex &&
+					plan->GetImageIndex("scratch_image") < plan->GetImageCount(),
 					"Live scratch names must resolve to physical resources alongside the external output!");
 			}
 			else
@@ -1816,8 +1853,8 @@ namespace
 				CHECK_TRUE(scratchRecord.bufferUsages.front().bufferIndex == RenderGraph::INVALID_INDEX &&
 					scratchRecord.imageUsages.front().imageIndex == RenderGraph::INVALID_INDEX,
 					"Culled pass diagnostics must not identify another resource's physical slot!");
-				ExpectThrows([&] { plan.GetBufferIndex("scratch"); }, "buffer has no active use");
-				ExpectThrows([&] { plan.GetImageIndex("scratch_image"); }, "image has no active use");
+				ExpectThrows([&] { plan->GetBufferIndex("scratch"); }, "buffer has no active use");
+				ExpectThrows([&] { plan->GetImageIndex("scratch_image"); }, "image has no active use");
 			}
 		}
 	}
@@ -2186,7 +2223,7 @@ namespace
 		graph.AddPass("read_b", readB);
 
 		graph.AddExtraPassDependency("read_a", "write_b");
-		const auto& plan = graph.Build();
+		const auto plan = graph.Build();
 
 		CHECK_TRUE(
 			RenderGraphTestProbe::GetBuiltImageIndex(graph, "scratch_a") ==
@@ -2207,9 +2244,9 @@ namespace
 			RenderGraphTestProbe::GetBuiltImageIndex(graph, "scratch_a"),
 			"Built image pass should use the physical image index!");
 
-		const auto& groups = plan.GetSubmitBatch(0).computeGroups;
+		const auto& groups = plan->GetSubmitBatch(0).computeGroups;
 		CHECK_TRUE(groups.size() == 4, "Both logical images must have a writer and a reader!");
-		const auto physical = plan.GetImageIndex("scratch_a");
+		const auto physical = plan->GetImageIndex("scratch_a");
 		const RenderGraph::ImageSubresourceRange cell(0, 0);
 		const std::vector<VkImageLayout> expectedLayouts{
 			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -2218,7 +2255,7 @@ namespace
 		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 		for (size_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex)
 		{
-			RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups[groupIndex], physical, cell, layout);
+			RenderGraphTestProbe::ReplayImagePrologueBarriers(*plan, groups[groupIndex], physical, cell, layout);
 			CHECK_TRUE(layout == expectedLayouts[groupIndex],
 				"Reusing an aliased image must preserve the layout history of its physical subresource!");
 		}
@@ -2354,19 +2391,19 @@ namespace
 		overwrite.SetNeverCull();
 		graph.AddPass("overwrite", overwrite);
 
-		const auto& plan = graph.Build();
-		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
+		const auto plan = graph.Build();
+		const auto& groups = plan->GetSubmitBatch(0).graphicsGroups;
 		CHECK_TRUE(groups.size() == 3 && groups.at(1).passes.size() == 2,
 			"Both sampled readers must share a managed render pass prologue!");
-		const auto input = plan.GetImageIndex("input");
+		const auto input = plan->GetImageIndex("input");
 		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-		RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups.front(), input, cell, layout);
+		RenderGraphTestProbe::ReplayImagePrologueBarriers(*plan, groups.front(), input, cell, layout);
 		const auto& first = groups.front().renderPassPlan.value().attachments.at(0);
 		CHECK_TRUE(first.image == input && first.initialLayout == layout && first.finalLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 			"The first attachment must establish the layout tracked after the render pass!");
 		layout = first.finalLayout;
 
-		const auto scopes = RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups.at(1), input, cell, layout);
+		const auto scopes = RenderGraphTestProbe::ReplayImagePrologueBarriers(*plan, groups.at(1), input, cell, layout);
 		CHECK_TRUE(layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "The merged readers must share one sampled layout transition!");
 		VkPipelineStageFlags visibleReadStages = 0;
 		for (const auto& masks : scopes)
@@ -2382,7 +2419,7 @@ namespace
 			VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 		CHECK_TRUE((visibleReadStages & readStages) == readStages, "The shared prologue must make the write visible to both subpasses!");
 
-		RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups.back(), input, cell, layout);
+		RenderGraphTestProbe::ReplayImagePrologueBarriers(*plan, groups.back(), input, cell, layout);
 		const auto& last = groups.back().renderPassPlan.value().attachments.at(0);
 		CHECK_TRUE(last.image == input && last.loadOp == finalLoadOp &&
 			last.initialLayout == layout && layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -2391,7 +2428,7 @@ namespace
 		{
 			const RenderGraph::ImageSubresourceRange untouched(0, 1);
 			VkImageLayout untouchedLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-			RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups.back(), input, untouched, untouchedLayout);
+			RenderGraphTestProbe::ReplayImagePrologueBarriers(*plan, groups.back(), input, untouched, untouchedLayout);
 			CHECK_TRUE(untouchedLayout == last.initialLayout,
 				"A newly used array layer must start in the same initial layout as the rest of the attachment!");
 		}
@@ -2720,6 +2757,7 @@ auto main(int argc, char** argv) -> int
 		TestFileUtilities();
 
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
+		TestRenderGraphBuildSnapshotsOutliveSource();
 		TestRenderGraphBarrierMasks();
 		TestRenderGraphImageBarrierMasks();
 		TestRenderGraphMultiReaderLayouts();
