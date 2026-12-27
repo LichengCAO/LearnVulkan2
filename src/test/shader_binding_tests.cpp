@@ -2095,6 +2095,8 @@ void main() { result.value = scratch.value + 1u; })");
 			}
 		};
 		Frame first(snapshot), second(snapshot);
+		const auto scratchHandle = snapshot->GetBufferHandle("scratch");
+		const auto outputHandle = snapshot->GetBufferHandle("output");
 		snapshot.reset();
 		const auto submitFrame = [&](Frame& frame, uint32_t seed)
 		{
@@ -2109,7 +2111,7 @@ void main() { result.value = scratch.value + 1u; })");
 			RenderGraphInstance::PassInfo write;
 			write.SetProcess([&, seed](RenderGraphInstance::ExecutionContext& context)
 			{
-				const Buffer& scratch = *context.ResolveBuffer("scratch");
+				const Buffer& scratch = *context.ResolveBuffer(scratchHandle);
 				frame.scratch = scratch.GetVkBuffer();
 				context.RecordCommands([&](CommandBuffer& commands)
 				{
@@ -2126,8 +2128,8 @@ void main() { result.value = scratch.value + 1u; })");
 			RenderGraphInstance::PassInfo copy;
 			copy.SetProcess([&](RenderGraphInstance::ExecutionContext& context)
 			{
-				const Buffer& scratch = *context.ResolveBuffer("scratch");
-				const Buffer& output = *context.ResolveBuffer("output");
+				const Buffer& scratch = *context.ResolveBuffer(scratchHandle);
+				const Buffer& output = *context.ResolveBuffer(outputHandle);
 				context.RecordCommands([&](CommandBuffer& commands)
 				{
 					ShaderResources resources;

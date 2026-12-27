@@ -59,6 +59,7 @@ public:
 	// so their access level is consistent with the definitions.
 	class BufferInfo;
 	class ImageInfo;
+	class BuildResult;
 
 private:
 	using BufferIndex = uint32_t;
@@ -77,6 +78,24 @@ private:
 	{
 		BUFFER,
 		IMAGE,
+	};
+
+	struct SnapshotIdentity {};
+
+	template<ResourceType>
+	class ResourceHandle
+	{
+		friend class BuildResult;
+
+	private:
+		std::shared_ptr<const SnapshotIdentity> m_snapshotIdentity;
+		uint32_t m_logicalIndex;
+
+		ResourceHandle(const std::shared_ptr<const SnapshotIdentity>& inSnapshotIdentity, uint32_t inLogicalIndex)
+			: m_snapshotIdentity(inSnapshotIdentity), m_logicalIndex(inLogicalIndex) {}
+
+	public:
+		auto operator==(const ResourceHandle& inOther) const noexcept -> bool = default;
 	};
 
 	enum class ResourceUsageType
@@ -284,6 +303,9 @@ private:
 	};
 
 public:
+	using BufferHandle = ResourceHandle<ResourceType::BUFFER>;
+	using ImageHandle = ResourceHandle<ResourceType::IMAGE>;
+
 	class BuildResult
 	{
 		friend class RenderGraph;
@@ -291,7 +313,7 @@ public:
 		friend struct RenderGraphTestProbe;
 
 	private:
-		struct NamedResource
+		struct LogicalResource
 		{
 			uint32_t physicalIndex = INVALID_INDEX;
 			bool external = false;
@@ -304,16 +326,23 @@ public:
 		std::vector<ImageInfo> images;
 		std::vector<SubmitBoundary> bufferBoundaries;
 		std::vector<SubmitBoundary> imageBoundaries;
-		std::unordered_map<std::string, NamedResource> namedBuffers;
-		std::unordered_map<std::string, NamedResource> namedImages;
+		const std::shared_ptr<const SnapshotIdentity> snapshotIdentity = std::make_shared<const SnapshotIdentity>();
+		std::vector<LogicalResource> logicalBuffers;
+		std::vector<LogicalResource> logicalImages;
+		std::unordered_map<std::string, uint32_t> nameToLogicalBuffer;
+		std::unordered_map<std::string, uint32_t> nameToLogicalImage;
 		std::unordered_map<std::string, PassIndex> nameToPass;
 
 		BuildResult() = default;
 		BuildResult(const BuildResult&) = delete;
 		auto operator=(const BuildResult&) -> BuildResult& = delete;
 
-		auto _GetNamedBuffer(const std::string& inName) const -> const NamedResource&;
-		auto _GetNamedImage(const std::string& inName) const -> const NamedResource&;
+		auto _GetLogicalBufferIndex(const std::string& inName) const -> uint32_t;
+		auto _GetLogicalImageIndex(const std::string& inName) const -> uint32_t;
+		auto _GetNamedBuffer(const std::string& inName) const -> const LogicalResource&;
+		auto _GetNamedImage(const std::string& inName) const -> const LogicalResource&;
+		auto _GetBufferIndex(const BufferHandle& inHandle) const -> BufferIndex;
+		auto _GetImageIndex(const ImageHandle& inHandle) const -> ImageIndex;
 
 	public:
 		// Pass records retain declared resource names even when the pass is culled.
@@ -333,6 +362,9 @@ public:
 		// Both lookups require a declared resource with at least one active use.
 		auto GetBufferIndex(const std::string& inName) const->BufferIndex;
 		auto GetImageIndex(const std::string& inName) const->ImageIndex;
+		// Handles identify active logical resources in this snapshot. Aliases have distinct handles.
+		auto GetBufferHandle(const std::string& inName) const -> BufferHandle;
+		auto GetImageHandle(const std::string& inName) const -> ImageHandle;
 		auto GetPassIndex(const std::string& inName) const->PassIndex;
 		auto GetImageAccessState(
 			PassIndex inPassIndex,

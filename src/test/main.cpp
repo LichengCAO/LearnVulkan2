@@ -15,9 +15,29 @@
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
 #include "utility/render_graph/render_graph.h"
 #include "utility/render_graph/render_graph_instance.h"
+#include <concepts>
 #endif
 
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
+template <typename Argument>
+concept ResolvesRenderGraphBuffer = requires(RenderGraphInstance::ExecutionContext& inContext, const Argument& inArgument)
+{
+	{ inContext.ResolveBuffer(inArgument) } -> std::same_as<Buffer*>;
+};
+
+template <typename Argument>
+concept ResolvesRenderGraphImage = requires(RenderGraphInstance::ExecutionContext& inContext, const Argument& inArgument)
+{
+	{ inContext.ResolveImage(inArgument) } -> std::same_as<Image*>;
+};
+
+static_assert(ResolvesRenderGraphBuffer<RenderGraph::BufferHandle>);
+static_assert(ResolvesRenderGraphImage<RenderGraph::ImageHandle>);
+static_assert(!ResolvesRenderGraphBuffer<RenderGraph::ImageHandle>);
+static_assert(!ResolvesRenderGraphImage<RenderGraph::BufferHandle>);
+static_assert(!ResolvesRenderGraphBuffer<uint32_t>);
+static_assert(!ResolvesRenderGraphImage<uint32_t>);
+
 struct RenderGraphTestProbe
 {
 	static void AppendBorrowedCommands(CommandBuffer& inBuffer, const Command* const* inCommands, size_t inCount)
@@ -1841,6 +1861,10 @@ namespace
 				"The physical plan must contain only resources used by scheduled passes!");
 			ExpectThrows([&] { plan->GetBufferIndex("missing"); }, "buffer name is not registered");
 			ExpectThrows([&] { plan->GetImageIndex("missing"); }, "image name is not registered");
+			ExpectThrows([&] { (void)plan->GetBufferHandle("missing"); }, "buffer name is not registered");
+			ExpectThrows([&] { (void)plan->GetImageHandle("missing"); }, "image name is not registered");
+			ExpectThrows([&] { (void)plan->GetBufferHandle("scratch_image"); }, "buffer name is not registered");
+			ExpectThrows([&] { (void)plan->GetImageHandle("output"); }, "image name is not registered");
 			if (keepScratchPass)
 			{
 				const auto scratchIndex = plan->GetBufferIndex("scratch");
@@ -1855,6 +1879,8 @@ namespace
 					"Culled pass diagnostics must not identify another resource's physical slot!");
 				ExpectThrows([&] { plan->GetBufferIndex("scratch"); }, "buffer has no active use");
 				ExpectThrows([&] { plan->GetImageIndex("scratch_image"); }, "image has no active use");
+				ExpectThrows([&] { (void)plan->GetBufferHandle("scratch"); }, "buffer has no active use");
+				ExpectThrows([&] { (void)plan->GetImageHandle("scratch_image"); }, "image has no active use");
 			}
 		}
 	}

@@ -70,13 +70,25 @@ struct RenderGraphInstance::BarrierCommandData
 auto RenderGraphInstance::ExecutionContext::ResolveBuffer(const std::string& inName) -> Buffer*
 {
 	CHECK_TRUE(m_pInstance != nullptr, "Render graph execution context is not initialized!");
-	return m_pInstance->_GetBuffer(inName);
+	return m_pInstance->_GetBuffer(m_pInstance->m_buildResult->GetBufferIndex(inName));
 }
 
 auto RenderGraphInstance::ExecutionContext::ResolveImage(const std::string& inName) -> Image*
 {
 	CHECK_TRUE(m_pInstance != nullptr, "Render graph execution context is not initialized!");
-	return m_pInstance->_GetImage(inName);
+	return m_pInstance->_GetImage(m_pInstance->m_buildResult->GetImageIndex(inName));
+}
+
+auto RenderGraphInstance::ExecutionContext::ResolveBuffer(const RenderGraph::BufferHandle& inHandle) -> Buffer*
+{
+	CHECK_TRUE(m_pInstance != nullptr, "Render graph execution context is not initialized!");
+	return m_pInstance->_GetBuffer(m_pInstance->m_buildResult->_GetBufferIndex(inHandle));
+}
+
+auto RenderGraphInstance::ExecutionContext::ResolveImage(const RenderGraph::ImageHandle& inHandle) -> Image*
+{
+	CHECK_TRUE(m_pInstance != nullptr, "Render graph execution context is not initialized!");
+	return m_pInstance->_GetImage(m_pInstance->m_buildResult->_GetImageIndex(inHandle));
 }
 
 void RenderGraphInstance::ExecutionContext::ConfigureGraphicsPipelineState(
@@ -284,18 +296,16 @@ void RenderGraphInstance::_ApplyPasses(const ExecuteInfo& inExecuteInfo)
 	}
 }
 
-auto RenderGraphInstance::_GetBuffer(const std::string& inName) const -> Buffer*
+auto RenderGraphInstance::_GetBuffer(BufferIndex inIndex) const -> Buffer*
 {
-	const BufferIndex index = m_buildResult->GetBufferIndex(inName);
-	CHECK_TRUE(index < m_buffers.size() && m_buffers[index] != nullptr, "Render graph buffer is not available!");
-	return m_buffers[index];
+	CHECK_TRUE(inIndex < m_buffers.size() && m_buffers[inIndex] != nullptr, "Render graph buffer is not available!");
+	return m_buffers[inIndex];
 }
 
-auto RenderGraphInstance::_GetImage(const std::string& inName) const -> Image*
+auto RenderGraphInstance::_GetImage(ImageIndex inIndex) const -> Image*
 {
-	const ImageIndex index = m_buildResult->GetImageIndex(inName);
-	CHECK_TRUE(index < m_images.size() && m_images[index] != nullptr, "Render graph image is not available!");
-	return m_images[index];
+	CHECK_TRUE(inIndex < m_images.size() && m_images[inIndex] != nullptr, "Render graph image is not available!");
+	return m_images[inIndex];
 }
 
 void RenderGraphInstance::_SetUpInternalResources()

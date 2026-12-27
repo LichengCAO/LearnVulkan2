@@ -192,18 +192,28 @@ auto RenderGraph::BuildResult::GetImageInfo(ImageIndex inImageIndex) const -> co
 	return images[inImageIndex];
 }
 
-auto RenderGraph::BuildResult::_GetNamedBuffer(const std::string& inName) const -> const NamedResource&
+auto RenderGraph::BuildResult::_GetLogicalBufferIndex(const std::string& inName) const -> uint32_t
 {
-	const auto iter = namedBuffers.find(inName);
-	CHECK_TRUE(iter != namedBuffers.end(), "Render graph build result buffer name is not registered!");
+	const auto iter = nameToLogicalBuffer.find(inName);
+	CHECK_TRUE(iter != nameToLogicalBuffer.end(), "Render graph build result buffer name is not registered!");
 	return iter->second;
 }
 
-auto RenderGraph::BuildResult::_GetNamedImage(const std::string& inName) const -> const NamedResource&
+auto RenderGraph::BuildResult::_GetLogicalImageIndex(const std::string& inName) const -> uint32_t
 {
-	const auto iter = namedImages.find(inName);
-	CHECK_TRUE(iter != namedImages.end(), "Render graph build result image name is not registered!");
+	const auto iter = nameToLogicalImage.find(inName);
+	CHECK_TRUE(iter != nameToLogicalImage.end(), "Render graph build result image name is not registered!");
 	return iter->second;
+}
+
+auto RenderGraph::BuildResult::_GetNamedBuffer(const std::string& inName) const -> const LogicalResource&
+{
+	return logicalBuffers[_GetLogicalBufferIndex(inName)];
+}
+
+auto RenderGraph::BuildResult::_GetNamedImage(const std::string& inName) const -> const LogicalResource&
+{
+	return logicalImages[_GetLogicalImageIndex(inName)];
 }
 
 auto RenderGraph::BuildResult::GetBufferIndex(const std::string& inName) const -> BufferIndex
@@ -218,6 +228,32 @@ auto RenderGraph::BuildResult::GetImageIndex(const std::string& inName) const ->
 	const ImageIndex index = _GetNamedImage(inName).physicalIndex;
 	CHECK_TRUE(index != INVALID_INDEX, "Render graph image has no active use!");
 	return index;
+}
+
+auto RenderGraph::BuildResult::GetBufferHandle(const std::string& inName) const -> BufferHandle
+{
+	const uint32_t index = _GetLogicalBufferIndex(inName);
+	CHECK_TRUE(logicalBuffers[index].physicalIndex != INVALID_INDEX, "Render graph buffer has no active use!");
+	return BufferHandle(snapshotIdentity, index);
+}
+
+auto RenderGraph::BuildResult::GetImageHandle(const std::string& inName) const -> ImageHandle
+{
+	const uint32_t index = _GetLogicalImageIndex(inName);
+	CHECK_TRUE(logicalImages[index].physicalIndex != INVALID_INDEX, "Render graph image has no active use!");
+	return ImageHandle(snapshotIdentity, index);
+}
+
+auto RenderGraph::BuildResult::_GetBufferIndex(const BufferHandle& inHandle) const -> BufferIndex
+{
+	CHECK_TRUE(inHandle.m_snapshotIdentity == snapshotIdentity, "Render graph buffer handle belongs to a different build snapshot!");
+	return logicalBuffers[inHandle.m_logicalIndex].physicalIndex;
+}
+
+auto RenderGraph::BuildResult::_GetImageIndex(const ImageHandle& inHandle) const -> ImageIndex
+{
+	CHECK_TRUE(inHandle.m_snapshotIdentity == snapshotIdentity, "Render graph image handle belongs to a different build snapshot!");
+	return logicalImages[inHandle.m_logicalIndex].physicalIndex;
 }
 
 auto RenderGraph::BuildResult::GetPassIndex(const std::string& inName) const -> PassIndex
@@ -2001,39 +2037,42 @@ void RenderGraph::_MaterializePhysicalResources(BuildContext& inoutContext, Buil
 		const auto& inResources,
 		const std::vector<uint32_t>& inAliasRoots,
 		auto& outPhysicalInfos,
-		auto& outNamedResources) -> std::vector<uint32_t>
+		std::vector<BuildResult::LogicalResource>& outLogicalResources,
+		std::unordered_map<std::string, uint32_t>& outNameToLogicalIndex)
 	{
 		CHECK_TRUE(inAliasRoots.size() == inInfos.size() && inResources.size() == inInfos.size(),
 			"Render graph resource alias mapping size is invalid!");
-		std::vector<uint32_t> logicalToPhysical(inInfos.size(), INVALID_INDEX);
-		outNamedResources.reserve(inInfos.size());
+		outLogicalResources.resize(inInfos.size());
+		outNameToLogicalIndex.reserve(inInfos.size());
 		for (uint32_t index = 0; index < inInfos.size(); ++index)
 		{
 			const auto& info = inInfos[index];
+			auto& logicalResource = outLogicalResources[index];
+			logicalResource.external = info.m_external;
+			outNameToLogicalIndex.emplace(info.m_name, index);
 			if (!inResources[index].usages.empty())
 			{
 				const uint32_t root = inAliasRoots[index];
 				CHECK_TRUE(root < inInfos.size() && inAliasRoots[root] == root,
 					"Render graph resource alias root is invalid!");
 				CHECK_TRUE(!inResources[root].usages.empty(), "Render graph alias root has no active use!");
-				if (logicalToPhysical[root] == INVALID_INDEX)
+				auto& rootResource = outLogicalResources[root];
+				if (rootResource.physicalIndex == INVALID_INDEX)
 				{
-					logicalToPhysical[root] = static_cast<uint32_t>(outPhysicalInfos.size());
+					rootResource.physicalIndex = static_cast<uint32_t>(outPhysicalInfos.size());
 					outPhysicalInfos.push_back(inInfos[root]);
 				}
-				logicalToPhysical[index] = logicalToPhysical[root];
+				logicalResource.physicalIndex = rootResource.physicalIndex;
 			}
-			outNamedResources.emplace(info.m_name, BuildResult::NamedResource{ logicalToPhysical[index], info.m_external });
 		}
-		return logicalToPhysical;
 	};
 
 	std::vector<BufferInfo> physicalBuffers;
 	std::vector<ImageInfo> physicalImages;
-	const auto logicalToPhysicalBuffers = funcMaterialize(inoutContext.bufferInfos, inoutContext.buffers,
-		inoutContext.bufferAliasRoots, physicalBuffers, inoutResult.namedBuffers);
-	const auto logicalToPhysicalImages = funcMaterialize(inoutContext.imageInfos, inoutContext.images,
-		inoutContext.imageAliasRoots, physicalImages, inoutResult.namedImages);
+	funcMaterialize(inoutContext.bufferInfos, inoutContext.buffers, inoutContext.bufferAliasRoots,
+		physicalBuffers, inoutResult.logicalBuffers, inoutResult.nameToLogicalBuffer);
+	funcMaterialize(inoutContext.imageInfos, inoutContext.images, inoutContext.imageAliasRoots,
+		physicalImages, inoutResult.logicalImages, inoutResult.nameToLogicalImage);
 
 	inoutContext.bufferInfos = std::move(physicalBuffers);
 	inoutContext.imageInfos = std::move(physicalImages);
@@ -2058,13 +2097,13 @@ void RenderGraph::_MaterializePhysicalResources(BuildContext& inoutContext, Buil
 
 		for (ImageUsage& usage : pass.imageUsages)
 		{
-			usage.imageIndex = logicalToPhysicalImages.at(usage.imageIndex);
+			usage.imageIndex = inoutResult.logicalImages.at(usage.imageIndex).physicalIndex;
 			CHECK_TRUE(usage.imageIndex < inoutContext.images.size(), "Materialized render graph image index is invalid!");
 			inoutContext.images[usage.imageIndex].usages.emplace_back(passIndex, usage);
 		}
 		for (BufferUsage& usage : pass.bufferUsages)
 		{
-			usage.bufferIndex = logicalToPhysicalBuffers.at(usage.bufferIndex);
+			usage.bufferIndex = inoutResult.logicalBuffers.at(usage.bufferIndex).physicalIndex;
 			CHECK_TRUE(usage.bufferIndex < inoutContext.buffers.size(), "Materialized render graph buffer index is invalid!");
 			BufferInfo& bufferInfo = inoutContext.bufferInfos[usage.bufferIndex];
 			if (bufferInfo.m_external)

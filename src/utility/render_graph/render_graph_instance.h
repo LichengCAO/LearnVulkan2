@@ -62,6 +62,9 @@ public:
 	public:
 		auto ResolveBuffer(const std::string& inName) -> Buffer*;
 		auto ResolveImage(const std::string& inName) -> Image*;
+		// The handle must come from this instance's build snapshot.
+		auto ResolveBuffer(const RenderGraph::BufferHandle& inHandle) -> Buffer*;
+		auto ResolveImage(const RenderGraph::ImageHandle& inHandle) -> Image*;
 		void ConfigureGraphicsPipelineState(GraphicsPipelineStateInfo& inoutStateInfo) const;
 		void RecordCommands(std::function<void(CommandBuffer&)> inProcess);
 	};
@@ -245,8 +248,8 @@ private:
 	void _CompileManagedRenderPass(const RenderGraph::SubmitBatch::PassGroupPlan& inGroup, CompiledPassGroup& inoutGroup);
 	auto _CreateManagedRenderPass(const RenderGraph::SubmitBatch::PassGroupPlan& inGroup) const -> ManagedRenderPass;
 	auto _BuildExternalDependencyBindings() const->std::vector<ExternalDependencyBinding>;
-	auto _GetBuffer(const std::string& inName) const->Buffer*;
-	auto _GetImage(const std::string& inName) const->Image*;
+	auto _GetBuffer(BufferIndex inIndex) const -> Buffer*;
+	auto _GetImage(ImageIndex inIndex) const -> Image*;
 	void _AppendPassCommands(PassIndex inPassIndex, CommandBuffer& inCommandBuffer);
 	void _AppendRenderPassCommands(const CompiledPassGroup& inGroup, const ManagedRenderPass& inRenderPass, CommandBuffer& inCommandBuffer);
 	auto _CompileBarrier(

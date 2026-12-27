@@ -178,6 +178,49 @@ Swapchain size 改变时，在相关 GPU 工作完成后重建使用该尺寸的
 有效载荷。实际内存开销还包含 VMA 分配、驱动对象和各 Context 的提交资源。测试在消费任何一帧的
 completion fence 前提交两帧，并分别验证读回结果。同一原生 queue 和不同 queue family 分别报告。
 
+## 类型化资源句柄
+
+构图、外部绑定和调试仍可使用字符串。构建完成后，可在 Host 准备阶段从快照查询
+`RenderGraph::BufferHandle` 和 `RenderGraph::ImageHandle`，再把它们捕获到 pass 回调中。
+下面假定 `compute` pass 已声明对 `source` Image 和 `result` Buffer 的活跃访问，
+`recordCompute` 负责录制应用的 compute 命令。
+
+```cpp
+auto snapshot = graph.Build();
+const auto sourceHandle = snapshot->GetImageHandle("source");
+const auto resultHandle = snapshot->GetBufferHandle("result");
+RenderGraphInstance instance(snapshot);
+
+RenderGraphInstance::PassInfo pass;
+pass.SetProcess([sourceHandle, resultHandle, recordCompute](RenderGraphInstance::ExecutionContext& context)
+{
+	Image* source = context.ResolveImage(sourceHandle);
+	Buffer* result = context.ResolveBuffer(resultHandle);
+	context.RecordCommands([&](CommandBuffer& commands) { recordCompute(commands, *source, *result); });
+});
+RenderGraphInstance::ExecuteInfo executeInfo;
+executeInfo.SetUpPass("compute", pass);
+```
+
+查找句柄时，未声明的名称、类型不匹配的名称和没有活跃使用的资源会报错。句柄标识一份快照中的
+逻辑资源，因此不同别名的句柄比较不相等。它们在同一个实例中可以解析到同一个物理资源。
+`ResolveBuffer` 和 `ResolveImage` 使用当前实例的资源绑定，返回的指针沿用字符串重载的借用规则。
+调用者仍须正确声明 pass 的资源访问并保留 GPU 使用的资源。
+
+同一快照构造的多个实例可以复用句柄。源图修改并重建后，旧句柄仍可用于持有旧快照的实例。
+解析时会拒绝其他快照的句柄，即使资源名称和索引相同。单独持有句柄只保留快照身份，
+快照、实例和 GPU 资源各自遵循原有的生命周期。回调中的解析错误遵循 `Execute()` 的
+失败契约，第一批命令成功排入录制后将终止进程。
+
+按每个名称解析 `N` 次计算，字符串重载执行 `N` 次名称表查询。若先取得句柄再解析 `N` 次，
+名称表只查询一次。两种重载都通过逻辑记录读取物理索引，再从实例资源表取指针。
+句柄重载用一次快照身份比较代替每次解析的名称查询。可以在仓库根目录运行以下命令核对调用路径。
+这是 Host 工作量对比，未测量延迟。
+
+```powershell
+rg -n -A 9 '::(Resolve(Buffer|Image)|Get(Buffer|Image)(Index|Handle)|_Get(Logical|Named)?(Buffer|Image)(Index)?)\(' src/utility/render_graph
+```
+
 ## PassGroup 录制测量
 
 在启用 RenderGraph 的 Debug 构建中运行 `learn_vulkan_tests --render-graph-recording-benchmark`。测试用 8 个 graphics PassGroup，每组录制 16 个延后执行的命令。两种模式各预热 8 次并交替测量 41 次。计时覆盖 `Execute()` 的 Host 准备、任务录制、合并和模拟提交，帧管理和 fence 等待在计时外。测试校验各组命令数和校验和，也校验两种模式各提交一次，分别提交 1 个和 8 个原生命令缓冲。

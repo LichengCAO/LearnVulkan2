@@ -916,9 +916,10 @@ struct ResourceSubmissionTestProbe
             consume.SetNeverCull();
             consume.AddSampledImage("internal", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
             graph.AddPass("consume", consume);
-            graph.Build();
+            const auto snapshot = graph.Build();
+            const auto importHandle = snapshot->GetImageHandle("import");
 
-            RenderGraphInstance instance(graph.GetBuildResult());
+            RenderGraphInstance instance(snapshot);
             std::array<Image, 2> imports;
             for (uint32_t index = 0; index < imports.size(); ++index)
             {
@@ -968,7 +969,7 @@ struct ResourceSubmissionTestProbe
                 pass = {};
                 pass.SetProcess([&](RenderGraphInstance::ExecutionContext& inContext)
                 {
-                    CHECK_TRUE(inContext.ResolveImage("import") == &image,
+                    CHECK_TRUE(inContext.ResolveImage(importHandle) == &image && inContext.ResolveImage("import") == &image,
                         "The callback must resolve this execution's external image!");
                     ++passCalls;
                 });
@@ -1072,6 +1073,133 @@ struct ResourceSubmissionTestProbe
                 "Distinct external attachments must select distinct framebuffers!");
             first->EndFrame();
             second->EndFrame();
+        });
+    }
+
+    static void RenderGraphResolvesTypedResources()
+    {
+        ClasBufferTestFixture::Run([]
+        {
+            int destroyed = 0;
+            HookScope hooks(destroyed);
+            vkDestroyImage = hooks.destroyImage;
+            NativeRecordingScope recording({.graphicsFamily = GRAPHICS_FAMILY, .graphicsAndComputeFamily = COMPUTE_FAMILY});
+            GraphTraceScope trace;
+
+            const std::array<std::string, 2> bufferNames{"buffer_a", "buffer_b"};
+            const std::array<std::string, 2> imageNames{"image_a", "image_b"};
+            const std::array<std::string, 2> passNames{"write_a", "write_b"};
+            const auto makeGraph = [&]
+            {
+                RenderGraph graph;
+                RenderGraph::BufferInfo buffer;
+                buffer.SetSize(256);
+                buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                RenderGraph::ImageInfo image;
+                image.CustomizeSize2D(8, 8);
+                image.CustomizeFormat(VK_FORMAT_R8G8B8A8_UNORM);
+                image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT);
+                for (size_t index = 0; index < passNames.size(); ++index)
+                {
+                    graph.AddBuffer(bufferNames[index], buffer);
+                    graph.AddImage(imageNames[index], image);
+                    RenderGraph::ComputePassInfo write;
+                    write.SetNeverCull();
+                    write.AddDescriptorStorageBuffer(bufferNames[index], VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        RenderGraph::AccessMode::Write);
+                    write.AddStorageImage(imageNames[index], VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, {},
+                        RenderGraph::AccessMode::Write);
+                    graph.AddPass(passNames[index], write);
+                }
+                graph.AddExtraPassDependency(passNames[0], passNames[1]);
+                return graph;
+            };
+            const auto getHandles = [&](const RenderGraph::BuildSnapshot& inSnapshot)
+            {
+                return std::pair{
+                    std::array{inSnapshot->GetBufferHandle(bufferNames[0]), inSnapshot->GetBufferHandle(bufferNames[1])},
+                    std::array{inSnapshot->GetImageHandle(imageNames[0]), inSnapshot->GetImageHandle(imageNames[1])}};
+            };
+
+            std::optional graph{makeGraph()};
+            const auto originalSnapshot = graph->Build();
+            const auto originalHandles = getHandles(originalSnapshot);
+            RenderGraphInstance original(originalSnapshot);
+            graph->EnableResourceAliasing(false);
+            const auto rebuiltSnapshot = graph->Build();
+            const auto rebuiltHandles = getHandles(rebuiltSnapshot);
+            graph.reset();
+            CHECK_TRUE(originalHandles == getHandles(originalSnapshot) &&
+                originalHandles.first[0] != originalHandles.first[1] && originalHandles.second[0] != originalHandles.second[1],
+                "Repeated lookup must identify the same logical resource and aliases must have distinct handles!");
+
+            auto foreignSnapshot = makeGraph().Build();
+            const std::weak_ptr<const RenderGraph::BuildResult> foreignObserver = foreignSnapshot;
+            const auto foreignHandles = getHandles(foreignSnapshot);
+
+            RenderGraphInstance peer(originalSnapshot), rebuilt(rebuiltSnapshot);
+            const auto expectRejected = [](const auto& inResolve)
+            {
+                try { inResolve(); }
+                catch (const std::runtime_error&) { return; }
+                CHECK_TRUE(false, "Resolving a handle from a different build snapshot must fail!");
+            };
+            std::array contexts{_Context(), _Context(), _Context()};
+            std::array<HostFence, 3> fences;
+            const auto submit = [&](size_t inFrame, RenderGraphInstance& inInstance, const auto& inHandles,
+                const auto& inOtherBuildHandles)
+            {
+                std::array<std::pair<Buffer*, Image*>, 2> resolved{};
+                auto& context = *contexts[inFrame];
+                context.StartFrame();
+                RenderGraphInstance::ExecuteInfo execute;
+                execute.SetDeviceContext(context);
+                execute.SetComputeCompletionFence(fences[inFrame]);
+                for (size_t index = 0; index < passNames.size(); ++index)
+                {
+                    RenderGraphInstance::PassInfo pass;
+                    pass.SetProcess([&, index](RenderGraphInstance::ExecutionContext& inContext)
+                    {
+                        auto* buffer = inContext.ResolveBuffer(inHandles.first[index]);
+                        auto* image = inContext.ResolveImage(inHandles.second[index]);
+                        CHECK_TRUE(buffer && image && buffer == inContext.ResolveBuffer(bufferNames[index]) &&
+                            image == inContext.ResolveImage(imageNames[index]),
+                            "Typed and string lookup must resolve the same live resources!");
+                        resolved[index] = {buffer, image};
+                        expectRejected([&] { (void)inContext.ResolveBuffer(inOtherBuildHandles.first[index]); });
+                        expectRejected([&] { (void)inContext.ResolveImage(inOtherBuildHandles.second[index]); });
+                        expectRejected([&] { (void)inContext.ResolveBuffer(foreignHandles.first[index]); });
+                        expectRejected([&] { (void)inContext.ResolveImage(foreignHandles.second[index]); });
+                        inContext.RecordCommands([](CommandBuffer& inCommands)
+                        {
+                            inCommands.AppendCommand([](VkCommandBuffer inCommand)
+                                { graphTrace->Record(inCommand, {std::string_view{"resolve"}}); });
+                        });
+                    });
+                    execute.SetUpPass(passNames[index], pass);
+                }
+                inInstance.Execute(execute);
+                return resolved;
+            };
+
+            const auto firstResult = submit(0, original, originalHandles, rebuiltHandles);
+            const auto peerResult = submit(1, peer, originalHandles, rebuiltHandles);
+            foreignSnapshot.reset();
+            CHECK_TRUE(foreignObserver.expired(), "Typed handles must leave the foreign build snapshot free to expire!");
+            const auto rebuiltResult = submit(2, rebuilt, rebuiltHandles, originalHandles);
+            for (size_t index = 0; index < contexts.size(); ++index)
+            {
+                contexts[index]->Wait(fences[index]);
+                contexts[index]->EndFrame();
+            }
+            CHECK_TRUE(firstResult[0].first && firstResult[0].second && firstResult[0] == firstResult[1] &&
+                peerResult[0].first && peerResult[0].second && peerResult[0] == peerResult[1],
+                "Both instances using the original snapshot must resolve aliased resources after rebuilding the graph!");
+            CHECK_TRUE(firstResult[0].first != peerResult[0].first && firstResult[0].second != peerResult[0].second,
+                "Instances sharing a snapshot must resolve their own internal buffers and images!");
+            CHECK_TRUE(rebuiltResult[0].first && rebuiltResult[0].second && rebuiltResult[1].first && rebuiltResult[1].second &&
+                rebuiltResult[0].first != rebuiltResult[1].first && rebuiltResult[0].second != rebuiltResult[1].second,
+                "The rebuilt instance must resolve each resource separately when aliasing is disabled!");
         });
     }
 
@@ -2030,6 +2158,7 @@ void RunResourceSubmissionTests()
     ResourceSubmissionTestProbe::RenderGraphPreflightsExternalBuffersAndDependencies();
     ResourceSubmissionTestProbe::RenderGraphUsesCallerContext();
     ResourceSubmissionTestProbe::RenderGraphRefreshesExecutionBindings();
+    ResourceSubmissionTestProbe::RenderGraphResolvesTypedResources();
     ResourceSubmissionTestProbe::RenderGraphRecordsCompletePassGroups();
     ResourceSubmissionTestProbe::RenderGraphResourceSynchronization();
 #endif
