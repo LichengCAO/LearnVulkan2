@@ -1,52 +1,27 @@
-cmake_minimum_required(VERSION 3.10)
-set(CMAKE_MOUDULE_PATH ${CMAKE_MOUDULE_PATH} "${CMAKE_SOURCE_DIR}/cmake")
+cmake_minimum_required(VERSION 3.22)
+project(learn_vulkan LANGUAGES C CXX)
 
-project(learn_vulkan)
-
-#find_package(Vulkan REQUIRED)
-
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/bin")
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/bin")
-
-##set output directory for realse and debug for visual studio
-foreach(OUTPUTCONFIG ${CMAKE_CONFIGURATION_TYPES})
-    string( TOUPPER ${OUTPUTCONFIG} OUTPUTCONFIG )
-    set( CMAKE_RUNTIME_OUTPUT_DIRECTORY_${OUTPUTCONFIG} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} )
-    set( CMAKE_LIBRARY_OUTPUT_DIRECTORY_${OUTPUTCONFIG} ${CMAKE_LIBRARY_OUTPUT_DIRECTORY} )
-    set( CMAKE_ARCHIVE_OUTPUT_DIRECTORY_${OUTPUTCONFIG} ${CMAKE_ARCHIVE_OUTPUT_DIRECTORY} )
-endforeach()
-
-# Source - https://stackoverflow.com/q
-# Posted by Jepessen
-# Retrieved 2025-12-19, License - CC BY-SA 4.0
-# set up visual studio
-if(MSVC)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Zc:__cplusplus /Zc:preprocessor")
+# A parent's BUILD_TESTING controls its own tests, not the LVK2 suite.
+set(LVK2_BUILD_TESTS OFF)
+if(PROJECT_IS_TOP_LEVEL)
+    option(BUILD_TESTING "Build and register the LVK2 tests" ON)
+    if(BUILD_TESTING)
+        set(LVK2_BUILD_TESTS ON)
+        enable_testing()
+    endif()
 endif()
+option(LVK2_ENABLE_SHADER_COMPILER "Build the optional shaderc-based GLSL compiler" OFF)
 
-#show folder in IDE
-set_property(GLOBAL PROPERTY USE_FOLDERS ON)
-
-option(BUILD_TESTING "Build and register the LVK2 tests" ON)
-if(BUILD_TESTING)
-    enable_testing()
-endif()
 include(cmake/rhi_host.cmake)
 if(NOT LEARN_VULKAN_BUILD_DEVICE)
     return()
 endif()
 
-#add_subdirectory(src)
-configure_file (
-    "${PROJECT_SOURCE_DIR}/src/config.h.in"
-    "${PROJECT_SOURCE_DIR}/src/config.h"
-)
-
-add_subdirectory(external)
-add_subdirectory(res)
-set_target_properties(ExternalLibs PROPERTIES FOLDER "ThirdParty")
+add_subdirectory(external EXCLUDE_FROM_ALL)
+configure_file(src/config.h.in generated/config.h)
+if(PROJECT_IS_TOP_LEVEL)
+    add_subdirectory(res)
+endif()
 
 # The Host translation units are owned by rhi_host in both configurations.
 set(RUNTIME_SOURCES
@@ -92,21 +67,20 @@ set(RUNTIME_SOURCES
 file(GLOB_RECURSE RUNTIME_HEADERS "src/my_vulkan/*.h" "src/utility/*.h")
 source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${RUNTIME_SOURCES} ${RUNTIME_HEADERS})
 add_library(learn_vulkan_runtime STATIC
-    ${RUNTIME_SOURCES} ${RUNTIME_HEADERS} src/common.h src/config.h)
-target_include_directories(learn_vulkan_runtime PUBLIC
-    src/my_vulkan
-    src/my_vulkan/command
-    src/my_vulkan/pipeline
-    src/my_vulkan/render_context
-    src/my_vulkan/resource
-    src/utility
-    src/utility/render_graph)
-target_link_libraries(learn_vulkan_runtime PUBLIC ExternalLibs rhi_host)
+    ${RUNTIME_SOURCES} ${RUNTIME_HEADERS} src/common.h)
+add_library(LVK2::lvk2 ALIAS learn_vulkan_runtime)
+target_include_directories(learn_vulkan_runtime
+    PUBLIC src/my_vulkan src/my_vulkan/command src/my_vulkan/resource
+    PRIVATE src/my_vulkan/pipeline src/my_vulkan/render_context src/utility src/utility/render_graph
+            "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_link_libraries(learn_vulkan_runtime
+    PUBLIC rhi_host glfw glm vk-bootstrap volk VulkanMemoryAllocator
+    PRIVATE lvk2_imgui enkiTS)
 if(MSVC)
-    target_compile_options(learn_vulkan_runtime PRIVATE /EHsc /utf-8)
+    target_compile_options(learn_vulkan_runtime PRIVATE /EHsc)
 endif()
 
-if(BUILD_TESTING)
+if(LVK2_BUILD_TESTS)
     add_executable(learn_vulkan_tests
         ${RHI_HOST_TEST_SOURCES}
         src/test/acceleration_structure_gpu_layout_tests.cpp
@@ -126,10 +100,9 @@ if(BUILD_TESTING)
         src/test/resource_submission_tests.cpp
         src/test/sampler_creation_tests.cpp
         src/test/shader_binding_tests.cpp)
-    target_link_libraries(learn_vulkan_tests PRIVATE learn_vulkan_runtime "${SHADERC_LIBRARY}")
-    target_include_directories(learn_vulkan_tests PRIVATE "${SHADERC_INCLUDE_DIR}")
+    target_link_libraries(learn_vulkan_tests PRIVATE LVK2::lvk2 LVK2::shader_compiler LVK2::shaderc)
     if(MSVC)
-        target_compile_options(learn_vulkan_tests PRIVATE /EHsc /utf-8)
+        target_compile_options(learn_vulkan_tests PRIVATE /EHsc)
     endif()
     if(SHADERC_RUNTIME_LIBRARY)
         add_custom_command(TARGET learn_vulkan_tests POST_BUILD

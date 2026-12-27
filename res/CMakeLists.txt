@@ -1,3 +1,5 @@
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
+
 function(funcAddToFolder target folder)
     set_property(TARGET ${target} PROPERTY FOLDER ${folder})
 endfunction()
