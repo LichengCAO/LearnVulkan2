@@ -119,7 +119,24 @@ pass 回调通过 Graph 提供的命令缓冲录制。
 
 每次 `Execute()` 都要求通过 `ExecuteInfo::SetUpPass()` 提供所有活跃 Pass 的回调。清屏覆盖值、外部资源绑定和同步对象也取自当次的 `ExecuteInfo`。外部资源的 handle、stage、access 和 layout 决定当次的 barrier。含外部附件的 RenderPass 和 framebuffer 描述根据实际绑定的图像格式、样本数、尺寸和 view 准备。
 
+默认将同一 submit 内同一逻辑队列的所有 PassGroup 放入一个录制输入。只有各组都能从独立的原生命令缓冲状态开始，且延后执行的原生录制回调可以并发运行时，才调用 `ExecuteInfo::CustomizeIndependentPassGroupRecording(true)`。如果某组沿用前一组的 pipeline、descriptor 或其他原生命令缓冲状态，使用默认设置。
+
+启用后，每个完整 PassGroup 成为独立的录制输入。多 subpass 的 managed RenderPass 仍作为一个整体录制。`DeviceContext` 通过现有任务调度器录制，仍可合并只含无状态命令的输入。`PassProcess` 按原有顺序在 `DeviceContext` 所属线程运行。原生提交保持原有的批次、队列、组顺序和同步对象。
+
 Internal resource 会跨 Execute 保留。调用者必须在同一 Instance 再次 Execute 或销毁前完成上一次 Execute。Swapchain size 改变时，应在相关 GPU 工作完成后重建整个 Instance。
+
+## PassGroup 录制测量
+
+在启用 RenderGraph 的 Debug 构建中运行 `learn_vulkan_tests --render-graph-recording-benchmark`。测试用 8 个 graphics PassGroup，每组录制 16 个延后执行的命令。两种模式各预热 8 次并交替测量 41 次。计时覆盖 `Execute()` 的 Host 准备、任务录制、合并和模拟提交，帧管理和 fence 等待在计时外。测试校验各组命令数和校验和，也校验两种模式各提交一次，分别提交 1 个和 8 个原生命令缓冲。
+
+以下数据来自 Windows 10 19045、Intel Core i7-10870H（8 核 16 线程）、MSVC 19.44 x64 Debug。调度器有 4 个线程。数值为 5 次运行的中位数，括号内是各次运行中位数的范围，单位为毫秒。
+
+| 每条命令的 CPU 循环次数 | 默认 | 独立 PassGroup |
+| --- | ---: | ---: |
+| 0 | 0.440（0.436–0.450） | 0.488（0.486–0.497） |
+| 8192 | 5.448（5.422–5.574） | 1.821（1.807–1.863） |
+
+轻量负载启用后 `Execute()` 变慢，重负载启用后变快。默认保留原有分组，由调用者按负载启用并行路径。测试替换 Vulkan 录制和提交入口，结果只评估该 Host 工作负载，未测量实际驱动的录制成本或 GPU 帧时间。
 
 ## Dependency 语义
 

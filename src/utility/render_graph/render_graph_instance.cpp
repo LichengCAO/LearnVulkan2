@@ -1269,10 +1269,8 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 
 	std::vector<std::unique_ptr<QueueDependency>> queueSyncDependencies;
 	bool submissionStarted = false;
-	auto submitGraphBatch = [&](QueueFamilyType queue, CommandBuffer&& commands, const SubmissionSyncInfo& syncInfo)
+	auto submitGraphBatch = [&](QueueFamilyType queue, std::vector<CommandBuffer> buffers, const SubmissionSyncInfo& syncInfo)
 	{
-		std::vector<CommandBuffer> buffers;
-		buffers.push_back(std::move(commands));
 		context.CommitCommandsToQueue(queue, std::move(buffers));
 		submissionStarted = true;
 		context.SubmitQueue(queue, syncInfo);
@@ -1291,6 +1289,43 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		{
 			inCommandBuffer._AppendCommands(&command, 1);
 		}
+	};
+
+	auto buildCommandBuffers = [&](const std::vector<CompiledPassGroup>& inGroups) -> std::vector<CommandBuffer>
+	{
+		if (inGroups.empty()) return {};
+
+		std::vector<CommandBuffer> buffers;
+		const bool splitGroups = inExecuteInfo.m_independentPassGroupRecording;
+		buffers.reserve(splitGroups ? inGroups.size() : 1);
+		for (const CompiledPassGroup& group : inGroups)
+		{
+			if (buffers.empty() || splitGroups)
+			{
+				buffers.emplace_back();
+			}
+			CommandBuffer& commandBuffer = buffers.back();
+			appendBarrier(group.queueAcquire, commandBuffer);
+			appendBarrier(group.prologue, commandBuffer);
+			if (group.renderPass.has_value())
+			{
+				_AppendRenderPassCommands(group, group.renderPass.value(), commandBuffer);
+			}
+			else if (group.dynamicRenderPass != INVALID_INDEX)
+			{
+				_AppendRenderPassCommands(group, dynamicRenderPasses[group.dynamicRenderPass], commandBuffer);
+			}
+			else
+			{
+				for (PassIndex passIndex : group.passes)
+				{
+					_AppendPassCommands(passIndex, commandBuffer);
+				}
+			}
+			appendBarrier(group.epilogue, commandBuffer);
+			appendBarrier(group.queueRelease, commandBuffer);
+		}
+		return buffers;
 	};
 
 	auto funcFillSyncInfo = [&](const std::vector<uint32_t>& inWaits, const std::vector<uint32_t>& inSignals)->SubmissionSyncInfo
@@ -1333,37 +1368,8 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		for (uint32_t submitIndex = 0; submitIndex < m_compiledPlan.submitBatches.size(); ++submitIndex)
 		{
 			const CompiledSubmitBatch& submitBatch = m_compiledPlan.submitBatches[submitIndex];
-			CommandBuffer graphicsCommandBuffer;
-			CommandBuffer computeCommandBuffer;
-
-			auto appendGroups = [&](const std::vector<CompiledPassGroup>& inGroups, CommandBuffer& inCommandBuffer)
-			{
-				for (const CompiledPassGroup& group : inGroups)
-				{
-					appendBarrier(group.queueAcquire, inCommandBuffer);
-					appendBarrier(group.prologue, inCommandBuffer);
-					if (group.renderPass.has_value())
-					{
-						_AppendRenderPassCommands(group, group.renderPass.value(), inCommandBuffer);
-					}
-					else if (group.dynamicRenderPass != INVALID_INDEX)
-					{
-						_AppendRenderPassCommands(group, dynamicRenderPasses[group.dynamicRenderPass], inCommandBuffer);
-					}
-					else
-					{
-						for (PassIndex passIndex : group.passes)
-						{
-							_AppendPassCommands(passIndex, inCommandBuffer);
-						}
-					}
-					appendBarrier(group.epilogue, inCommandBuffer);
-					appendBarrier(group.queueRelease, inCommandBuffer);
-				}
-			};
-
-			appendGroups(submitBatch.graphicsGroups, graphicsCommandBuffer);
-			appendGroups(submitBatch.computeGroups, computeCommandBuffer);
+			auto graphicsCommandBuffers = buildCommandBuffers(submitBatch.graphicsGroups);
+			auto computeCommandBuffers = buildCommandBuffers(submitBatch.computeGroups);
 
 			if (!submitBatch.graphicsGroups.empty())
 			{
@@ -1373,7 +1379,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 				{
 					syncInfo.SetFence(*inExecuteInfo.m_graphicsCompletionFence);
 				}
-				submitGraphBatch(QueueFamilyType::GRAPHICS, std::move(graphicsCommandBuffer), syncInfo);
+				submitGraphBatch(QueueFamilyType::GRAPHICS, std::move(graphicsCommandBuffers), syncInfo);
 			}
 			if (!submitBatch.computeGroups.empty())
 			{
@@ -1383,7 +1389,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 				{
 					syncInfo.SetFence(*inExecuteInfo.m_computeCompletionFence);
 				}
-				submitGraphBatch(QueueFamilyType::COMPUTE, std::move(computeCommandBuffer), syncInfo);
+				submitGraphBatch(QueueFamilyType::COMPUTE, std::move(computeCommandBuffers), syncInfo);
 			}
 		}
 		for (const std::unique_ptr<QueueDependency>& dependency : queueSyncDependencies)

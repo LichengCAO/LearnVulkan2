@@ -114,12 +114,17 @@ public:
 		DeviceContext* m_deviceContext = nullptr;
 		HostFence* m_graphicsCompletionFence = nullptr;
 		HostFence* m_computeCompletionFence = nullptr;
+		bool m_independentPassGroupRecording = false;
 
 	public:
 		// Use the context on its owning thread with an active frame. Submit
 		// pending recordings on the queues used by the graph before Execute.
 		// Acquire dependencies must have been signaled on this context.
 		void SetDeviceContext(DeviceContext& inContext) { m_deviceContext = &inContext; }
+		// Enable when each PassGroup can start with fresh native command buffer state
+		// and its deferred recording callbacks can run concurrently with other groups.
+		// PassProcess callbacks still run on the context thread in graph order.
+		void CustomizeIndependentPassGroupRecording(bool inEnabled) { m_independentPassGroupRecording = inEnabled; }
 		void SetUpPass(
 			const std::string& inName,
 			const PassInfo& inPassInfo);

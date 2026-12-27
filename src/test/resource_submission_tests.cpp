@@ -11,7 +11,10 @@
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
 #include "clas_buffer_test_fixture.h"
 #include "utility/render_graph/render_graph_instance.h"
+#include <chrono>
+#include <iostream>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <variant>
 #endif
@@ -90,7 +93,10 @@ struct ResourceSubmissionTestProbe
             float clearRed;
         };
 
-        using Command = std::variant<std::string_view, VkBufferMemoryBarrier, VkImageMemoryBarrier, RenderPassBegin>;
+        enum class RenderPassBoundary { NextSubpass, End };
+
+        using Command = std::variant<std::string_view, VkBufferMemoryBarrier, VkImageMemoryBarrier,
+            RenderPassBegin, RenderPassBoundary>;
 
         struct Event
         {
@@ -98,6 +104,7 @@ struct ResourceSubmissionTestProbe
             VkPipelineStageFlags srcStage = 0;
             VkPipelineStageFlags dstStage = 0;
             size_t submit = 0;
+            VkCommandBuffer buffer = VK_NULL_HANDLE;
         };
 
         struct Submit
@@ -122,11 +129,13 @@ struct ResourceSubmissionTestProbe
             std::lock_guard lock(mutex);
             for (uint32_t i = 0; i < inSubmit.commandBufferInfoCount; ++i)
             {
-                const auto recording = recordings.extract(inSubmit.pCommandBufferInfos[i].commandBuffer);
+                const VkCommandBuffer buffer = inSubmit.pCommandBufferInfos[i].commandBuffer;
+                const auto recording = recordings.extract(buffer);
                 CHECK_TRUE(!recording.empty(), "Every submitted test command buffer must have captured commands!");
                 for (Event event : recording.mapped())
                 {
                     event.submit = submits.size();
+                    event.buffer = buffer;
                     events.push_back(std::move(event));
                 }
             }
@@ -259,12 +268,21 @@ struct ResourceSubmissionTestProbe
 
         static void VKAPI_PTR _DestroyFramebuffer(VkDevice, VkFramebuffer, const VkAllocationCallbacks*) {}
         static void VKAPI_PTR _DestroyRenderPass(VkDevice, VkRenderPass, const VkAllocationCallbacks*) {}
-        static void VKAPI_PTR _EndRenderPass(VkCommandBuffer) {}
+        static void VKAPI_PTR _NextSubpass(VkCommandBuffer inBuffer, VkSubpassContents)
+        {
+            graphTrace->Record(inBuffer, {GraphSubmissionTrace::RenderPassBoundary::NextSubpass});
+        }
+
+        static void VKAPI_PTR _EndRenderPass(VkCommandBuffer inBuffer)
+        {
+            graphTrace->Record(inBuffer, {GraphSubmissionTrace::RenderPassBoundary::End});
+        }
 
         PFN_vkCreateFramebuffer createFramebuffer = std::exchange(vkCreateFramebuffer, _CreateFramebuffer);
         PFN_vkDestroyFramebuffer destroyFramebuffer = std::exchange(vkDestroyFramebuffer, _DestroyFramebuffer);
         PFN_vkDestroyRenderPass destroyRenderPass = std::exchange(vkDestroyRenderPass, _DestroyRenderPass);
         PFN_vkCmdBeginRenderPass begin = std::exchange(vkCmdBeginRenderPass, _BeginRenderPass);
+        PFN_vkCmdNextSubpass next = std::exchange(vkCmdNextSubpass, _NextSubpass);
         PFN_vkCmdEndRenderPass end = std::exchange(vkCmdEndRenderPass, _EndRenderPass);
         std::optional<RenderPreparationScope> cache{std::in_place, _CreateRenderPass};
 
@@ -272,6 +290,7 @@ struct ResourceSubmissionTestProbe
         {
             cache.reset();
             vkCmdEndRenderPass = end;
+            vkCmdNextSubpass = next;
             vkCmdBeginRenderPass = begin;
             vkDestroyRenderPass = destroyRenderPass;
             vkDestroyFramebuffer = destroyFramebuffer;
@@ -509,6 +528,7 @@ struct ResourceSubmissionTestProbe
     {
         PFN_vkCreateCommandPool create = vkCreateCommandPool;
         PFN_vkDestroyCommandPool destroy = vkDestroyCommandPool;
+        PFN_vkResetCommandPool reset = vkResetCommandPool;
         PFN_vkAllocateCommandBuffers allocate = vkAllocateCommandBuffers;
         PFN_vkBeginCommandBuffer begin = vkBeginCommandBuffer;
         PFN_vkEndCommandBuffer end = vkEndCommandBuffer;
@@ -520,6 +540,7 @@ struct ResourceSubmissionTestProbe
             vkCreateCommandPool = [](VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* pool)
                 { *pool = reinterpret_cast<VkCommandPool>(uintptr_t(7)); return VK_SUCCESS; };
             vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {};
+            vkResetCommandPool = [](VkDevice, VkCommandPool, VkCommandPoolResetFlags) -> VkResult { return VK_SUCCESS; };
             vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* buffer) -> VkResult
             {
                 static std::atomic<uintptr_t> next = 30;
@@ -538,6 +559,7 @@ struct ResourceSubmissionTestProbe
             vkEndCommandBuffer = end;
             vkBeginCommandBuffer = begin;
             vkAllocateCommandBuffers = allocate;
+            vkResetCommandPool = reset;
             vkDestroyCommandPool = destroy;
             vkCreateCommandPool = create;
         }
@@ -930,6 +952,7 @@ struct ResourceSubmissionTestProbe
                 execute.SetDeviceContext(context);
                 execute.SetGraphicsCompletionFence(graphicsFences[index]);
                 execute.SetComputeCompletionFence(computeFences[index]);
+                if (index != 0) execute.CustomizeIndependentPassGroupRecording(true);
 
                 RenderGraphInstance::PassInfo pass;
                 pass.SetProcess([&](RenderGraphInstance::ExecutionContext& inContext)
@@ -1050,6 +1073,229 @@ struct ResourceSubmissionTestProbe
             first->EndFrame();
             second->EndFrame();
         });
+    }
+
+    static void RenderGraphRecordsCompletePassGroups()
+    {
+        ClasBufferTestFixture::Run([]
+        {
+            int destroyed = 0;
+            HookScope hooks(destroyed);
+            vkDestroyImage = hooks.destroyImage;
+            NativeRecordingScope recording({.graphicsFamily = GRAPHICS_FAMILY, .graphicsAndComputeFamily = COMPUTE_FAMILY});
+            GraphTraceScope trace;
+            GraphRenderingScope rendering;
+
+            RenderGraph graph;
+            RenderGraph::ImageInfo image;
+            image.CustomizeSize2D(8, 8);
+            image.CustomizeFormat(VK_FORMAT_R8G8B8A8_UNORM);
+            graph.AddImage("color", image);
+            RenderGraph::AttachmentInfo attachment;
+            attachment.SetLoadStoreOperations(VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+            RenderGraph::SubpassInfo first, second;
+            first.AddColorAttachment(0, "color", attachment);
+            attachment.SetLoadStoreOperations(VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
+            second.AddColorAttachment(0, "color", attachment);
+            graph.AddPass("first", first);
+            graph.AddPass("second", second);
+            RenderGraph::GraphicsPassInfo sample;
+            sample.AddSampledImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+            sample.SetNeverCull();
+            graph.AddPass("sample", sample);
+            graph.Build();
+
+            auto context = _Context();
+            RenderGraphInstance instance(graph);
+            HostFence fence;
+            RenderGraphInstance::ExecuteInfo execute;
+            execute.SetDeviceContext(*context);
+            execute.SetGraphicsCompletionFence(fence);
+            std::vector<std::string_view> preparedPasses;
+            const auto contextThread = std::this_thread::get_id();
+            for (const std::string_view name : {"first", "second", "sample"})
+            {
+                RenderGraphInstance::PassInfo pass;
+                pass.SetProcess([&, name](RenderGraphInstance::ExecutionContext& inContext)
+                {
+                    CHECK_TRUE(std::this_thread::get_id() == contextThread, "Pass preparation must run on the context thread!");
+                    preparedPasses.push_back(name);
+                    inContext.RecordCommands([name](CommandBuffer& inCommands)
+                    {
+                        inCommands.AppendCommand([name](VkCommandBuffer inBuffer) { graphTrace->Record(inBuffer, {name}); });
+                    });
+                });
+                execute.SetUpPass(std::string(name), pass);
+            }
+
+            constexpr std::array<std::string_view, 3> expectedPasses{"first", "second", "sample"};
+            using Boundary = GraphSubmissionTrace::RenderPassBoundary;
+            for (const auto option : {std::optional<bool>{}, std::optional<bool>{true}, std::optional<bool>{false}})
+            {
+                if (option) execute.CustomizeIndependentPassGroupRecording(*option);
+                trace.trace.events.clear();
+                trace.trace.submits.clear();
+                preparedPasses.clear();
+                context->StartFrame();
+                const size_t waitsBeforeExecute = hooks.state.waitCount;
+                instance.Execute(execute);
+                CHECK_TRUE(std::ranges::equal(preparedPasses, expectedPasses), "Pass preparation must preserve graph order!");
+                CHECK_TRUE(hooks.state.waitCount == waitsBeforeExecute && hooks.state.idleCount == 0,
+                    "Graph execution must not wait for native completion!");
+                CHECK_TRUE(trace.trace.submits.size() == 1 && hooks.state.lastCommands.size() == (option.value_or(false) ? 2 : 1),
+                    "Independent groups must use separate primaries in the same native submission!");
+
+                const auto firstIndex = trace.trace.FindPass("first");
+                const auto secondIndex = trace.trace.FindPass("second");
+                const auto sampleIndex = trace.trace.FindPass("sample");
+                const auto& events = trace.trace.events;
+                CHECK_TRUE(firstIndex > 0 && secondIndex == firstIndex + 2 && secondIndex + 1 < sampleIndex,
+                    "The managed pass scope must precede its sampling consumer!");
+                CHECK_TRUE(std::holds_alternative<GraphSubmissionTrace::RenderPassBegin>(events.at(firstIndex - 1).command) &&
+                    std::get<Boundary>(events.at(firstIndex + 1).command) == Boundary::NextSubpass &&
+                    std::get<Boundary>(events.at(secondIndex + 1).command) == Boundary::End,
+                    "The managed pass must begin, advance and end around its two subpasses!");
+                CHECK_TRUE(std::ranges::all_of(std::span(events).subspan(firstIndex - 1, 5), [&](const auto& event)
+                    { return event.buffer == hooks.state.lastCommands.front(); }),
+                    "All commands in a managed render pass must use the first submitted primary!");
+                CHECK_TRUE(events.at(sampleIndex).buffer == hooks.state.lastCommands.back(),
+                    "The sampling pass must record to the last submitted primary!");
+                const auto beforeSample = std::span(events).subspan(secondIndex + 2, sampleIndex - secondIndex - 2);
+                CHECK_TRUE(std::ranges::any_of(beforeSample, [&](const auto& event)
+                {
+                    const auto* barrier = std::get_if<VkImageMemoryBarrier>(&event.command);
+                    return barrier != nullptr && barrier->oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                        barrier->newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                        (barrier->dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0;
+                }), "The sampled-image transition must execute after render-pass end and before its consumer!");
+                context->Wait(fence);
+                context->EndFrame();
+            }
+        });
+    }
+
+    static void RenderGraphRecordingBenchmark()
+    {
+        using Clock = std::chrono::steady_clock;
+        constexpr size_t groupCount = 8;
+        constexpr size_t commandsPerGroup = 16;
+        constexpr size_t warmupSamples = 8;
+        constexpr size_t timedSamples = 41;
+        struct alignas(64) RecordingResult
+        {
+            size_t commands = 0;
+            uint64_t checksum = 0;
+        };
+
+        int destroyed = 0;
+        HookScope hooks(destroyed);
+        NativeRecordingScope recording({.graphicsFamily = GRAPHICS_FAMILY, .graphicsAndComputeFamily = COMPUTE_FAMILY});
+        auto context = _Context();
+        HostFence fence;
+        std::array<std::string, groupCount> names;
+        RenderGraph graph;
+        RenderGraph::GraphicsPassInfo group;
+        group.SetNeverCull();
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            names[i] = "record/" + std::to_string(i);
+            graph.AddPass(names[i], group);
+        }
+        graph.Build();
+        RenderGraphInstance instance(graph);
+
+        const auto mix = [](uint64_t value, size_t rounds) -> uint64_t
+        {
+            for (size_t round = 0; round < rounds; ++round)
+            {
+                value ^= value >> 17;
+                value *= 0x9e3779b97f4a7c15ULL;
+                value ^= value >> 29;
+            }
+            return value;
+        };
+
+        std::cout << "RenderGraph Execute with mocked Vulkan pools, recording and submission\n"
+                  << "groups=" << groupCount << ", commands/group=" << commandsPerGroup
+                  << ", scheduler threads=" << MyTaskScheduler::THREAD_COUNT
+                  << ", logical CPUs=" << std::thread::hardware_concurrency()
+                  << ", warmup/mode=" << warmupSamples << ", samples/mode=" << timedSamples << '\n';
+
+        for (const size_t rounds : {size_t{0}, size_t{8192}})
+        {
+            std::array<RecordingResult, groupCount> actual{};
+            std::array<uint64_t, groupCount> expected{};
+            RenderGraphInstance::ExecuteInfo baseline;
+            baseline.SetDeviceContext(*context);
+            baseline.SetGraphicsCompletionFence(fence);
+            for (size_t i = 0; i < names.size(); ++i)
+            {
+                for (size_t command = 0; command < commandsPerGroup; ++command)
+                {
+                    expected[i] += mix(1 + i * commandsPerGroup + command, rounds);
+                }
+                RenderGraphInstance::PassInfo pass;
+                pass.SetProcess([&, i](RenderGraphInstance::ExecutionContext& inContext)
+                {
+                    inContext.RecordCommands([&, i](CommandBuffer& inCommands)
+                    {
+                        for (size_t command = 0; command < commandsPerGroup; ++command)
+                        {
+                            const uint64_t seed = 1 + i * commandsPerGroup + command;
+                            inCommands.AppendCommand([&, i, seed](VkCommandBuffer)
+                            {
+                                actual[i].checksum += mix(seed, rounds);
+                                ++actual[i].commands;
+                            });
+                        }
+                    });
+                });
+                baseline.SetUpPass(names[i], pass);
+            }
+
+            std::array<RenderGraphInstance::ExecuteInfo, 2> modes{baseline, baseline};
+            modes[1].CustomizeIndependentPassGroupRecording(true);
+            std::array<std::vector<double>, 2> timings;
+            for (auto& samples : timings) samples.reserve(timedSamples);
+            for (size_t sample = 0; sample < warmupSamples + timedSamples; ++sample)
+            {
+                for (size_t offset = 0; offset < modes.size(); ++offset)
+                {
+                    const size_t mode = (sample + offset) % modes.size();
+                    actual = {};
+                    context->StartFrame();
+                    const size_t earlierSubmits = hooks.state.submitCount;
+                    const size_t earlierWaits = hooks.state.waitCount;
+                    const auto start = Clock::now();
+                    instance.Execute(modes[mode]);
+                    const auto finish = Clock::now();
+                    CHECK_TRUE(hooks.state.submitCount == earlierSubmits + 1 &&
+                        hooks.state.waitCount == earlierWaits && hooks.state.idleCount == 0 &&
+                        hooks.state.lastCommands.size() == (mode == 0 ? 1 : groupCount),
+                        "Benchmark must record the expected primaries in one submission without waiting for the GPU!");
+                    for (size_t i = 0; i < actual.size(); ++i)
+                    {
+                        CHECK_TRUE(actual[i].commands == commandsPerGroup && actual[i].checksum == expected[i],
+                            "Each benchmark command must run and contribute its expected output!");
+                    }
+                    context->Wait(fence);
+                    context->EndFrame();
+                    if (sample >= warmupSamples)
+                        timings[mode].push_back(std::chrono::duration<double, std::micro>(finish - start).count());
+                }
+            }
+
+            for (size_t mode = 0; mode < modes.size(); ++mode)
+            {
+                auto& samples = timings[mode];
+                std::ranges::sort(samples);
+                std::cout << "rounds/command=" << rounds
+                          << ", mode=" << (mode == 0 ? "default" : "independent")
+                          << ", primaries=" << (mode == 0 ? 1 : groupCount)
+                          << ", Execute us median=" << samples[samples.size() / 2]
+                          << ", min=" << samples.front() << ", max=" << samples.back() << '\n';
+            }
+        }
     }
 
     static void _ExecuteRecordedGraph(const RenderGraph& inGraph, std::span<const std::string_view> inPasses)
@@ -1768,6 +2014,11 @@ void RunRenderGraphSubmitFailureCase(size_t inFailAtSubmit)
 {
     ResourceSubmissionTestProbe::RenderGraphUsesCallerContext(inFailAtSubmit);
 }
+
+void RunRenderGraphRecordingBenchmark()
+{
+    ResourceSubmissionTestProbe::RenderGraphRecordingBenchmark();
+}
 #endif
 
 void RunResourceSubmissionTests()
@@ -1779,6 +2030,7 @@ void RunResourceSubmissionTests()
     ResourceSubmissionTestProbe::RenderGraphPreflightsExternalBuffersAndDependencies();
     ResourceSubmissionTestProbe::RenderGraphUsesCallerContext();
     ResourceSubmissionTestProbe::RenderGraphRefreshesExecutionBindings();
+    ResourceSubmissionTestProbe::RenderGraphRecordsCompletePassGroups();
     ResourceSubmissionTestProbe::RenderGraphResourceSynchronization();
 #endif
     ResourceSubmissionTestProbe::RenderingPreparationRunsWithoutProgramBindings();
