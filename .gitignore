@@ -7,6 +7,3 @@
 /CMakeSetting.json
 /CMakeSettings.json
 /CMakeUserPresets.json
-
-# Local verification code (optional; not required to build the project)
-/src/shader_binding_tests.cpp

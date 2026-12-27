@@ -62,6 +62,14 @@ struct ResourceLifetimeTestProbe
     static void Prepare(CommandBuffer& commands) { commands._PrepareRenderPassCommands(); }
 };
 
+// Shader binding tests mock the native image and view calls and retain the view through recording.
+auto MakeShaderBindingTestView(uintptr_t handle, VkFormat format, VkImageUsageFlags usage) -> ImageView
+{
+    Image image;
+    ResourceLifetimeTestProbe::SetImage(image, handle, 16, 16, 1, 1, format, usage, VK_SAMPLE_COUNT_1_BIT);
+    return image.View();
+}
+
 namespace
 {
 #if defined(_MSC_VER) && defined(_DEBUG)

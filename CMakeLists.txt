@@ -29,6 +29,10 @@ endif()
 #show folder in IDE
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+option(BUILD_TESTING "Build and register the LVK2 tests" ON)
+if(BUILD_TESTING)
+    enable_testing()
+endif()
 include(cmake/rhi_host.cmake)
 if(NOT LEARN_VULKAN_BUILD_DEVICE)
     return()
@@ -40,117 +44,105 @@ configure_file (
     "${PROJECT_SOURCE_DIR}/src/config.h"
 )
 
-#ref: https://blog.csdn.net/vv1025/article/details/131117925
-macro(source_group_by_dir source_files)
-    if(MSVC)
-        set(sgbd_cur_dir ${CMAKE_CURRENT_SOURCE_DIR})
-        foreach(sgbd_file ${${source_files}})
-            string(REGEX REPLACE ${sgbd_cur_dir}/\(.*\) \\1 sgbd_fpath ${sgbd_file})
-            string(REGEX REPLACE "\(.*\)/.*" \\1 sgbd_group_name ${sgbd_fpath})
-            string(COMPARE EQUAL ${sgbd_fpath} ${sgbd_group_name} sgbd_nogroup)
-            string(REPLACE "/" "\\" sgbd_group_name ${sgbd_group_name})
-            if(sgbd_nogroup)
-                set(sgbd_group_name "\\")
-            endif(sgbd_nogroup)
-            source_group(${sgbd_group_name} FILES ${sgbd_file})
-        endforeach(sgbd_file)
-    endif(MSVC)
-endmacro(source_group_by_dir)
-
-file(GLOB_RECURSE SOURCES "src/*.cpp")
-list(REMOVE_ITEM SOURCES ${RHI_HOST_SOURCES})
-file(GLOB_RECURSE HEADERS "src/*.h" "src/*.hpp")
-list(FILTER SOURCES EXCLUDE REGEX "/build[^/]*/")
-list(FILTER HEADERS EXCLUDE REGEX "/build[^/]*/")
-
-set(ALL_FILES ${HEADERS} ${SOURCES})
-
-source_group_by_dir(ALL_FILES)
-
-add_executable(${CMAKE_PROJECT_NAME} ${ALL_FILES})
-set(LEARN_VULKAN_HAS_SHADER_BINDING_TESTS OFF)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/test/shader_binding_tests.cpp")
-    set(LEARN_VULKAN_HAS_SHADER_BINDING_TESTS ON)
-    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE LEARN_VULKAN_HAS_SHADER_BINDING_TESTS=1)
-endif()
-if(MSVC)
-    target_compile_options(learn_vulkan PRIVATE /EHsc /utf-8)
-endif()
-enable_testing()
-add_test(NAME learn_vulkan_tests COMMAND $<TARGET_FILE:learn_vulkan>)
-option(LEARN_VULKAN_GPU_TESTS "Enable headless Vulkan 1.3 shader binding smoke tests" OFF)
-if(LEARN_VULKAN_GPU_TESTS AND LEARN_VULKAN_HAS_SHADER_BINDING_TESTS)
-    add_test(NAME learn_vulkan_gpu_tests
-        COMMAND ${CMAKE_COMMAND} -E env LEARN_VULKAN_GPU_TESTS=1 $<TARGET_FILE:learn_vulkan>)
-    set_tests_properties(learn_vulkan_gpu_tests PROPERTIES RUN_SERIAL TRUE)
-endif()
-
-find_path(SHADERC_INCLUDE_DIR
-    NAMES shaderc/shaderc.hpp
-    HINTS "$ENV{VK_SDK_PATH}/Include" "$ENV{VULKAN_SDK}/include")
-find_library(SHADERC_SHARED_LIBRARY
-    NAMES shaderc_shared
-    HINTS "$ENV{VK_SDK_PATH}/Lib" "$ENV{VULKAN_SDK}/lib")
-find_library(SHADERC_COMBINED_LIBRARY
-    NAMES shaderc_combined
-    HINTS "$ENV{VK_SDK_PATH}/Lib" "$ENV{VULKAN_SDK}/lib")
-if(SHADERC_SHARED_LIBRARY)
-    set(SHADERC_LIBRARY "${SHADERC_SHARED_LIBRARY}")
-    find_file(SHADERC_RUNTIME_LIBRARY
-        NAMES shaderc_shared.dll shaderc_sharedd.dll
-        HINTS "$ENV{VK_SDK_PATH}/Bin" "$ENV{VULKAN_SDK}/bin")
-elseif(SHADERC_COMBINED_LIBRARY)
-    set(SHADERC_LIBRARY "${SHADERC_COMBINED_LIBRARY}")
-endif()
-if(NOT SHADERC_INCLUDE_DIR OR NOT SHADERC_LIBRARY)
-    message(FATAL_ERROR "shaderc was not found. Set SHADERC_INCLUDE_DIR and SHADERC_LIBRARY or configure VK_SDK_PATH.")
-endif()
-
-# Set the startup project for Visual Studio
-set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT ${CMAKE_PROJECT_NAME})
-
-# Prefer local SDK headers; keep the existing FetchContent fallback when unavailable.
-find_path(LEARN_VULKAN_INCLUDE_DIR NAMES vulkan/vk_platform.h
-    HINTS "${SHADERC_INCLUDE_DIR}" "$ENV{VULKAN_SDK}/Include" "$ENV{VK_SDK_PATH}/Include")
-if(LEARN_VULKAN_INCLUDE_DIR AND NOT TARGET Vulkan::Headers)
-    add_library(Vulkan::Headers INTERFACE IMPORTED)
-    set_target_properties(Vulkan::Headers PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${LEARN_VULKAN_INCLUDE_DIR}")
-    get_filename_component(VULKAN_HEADERS_INSTALL_DIR "${LEARN_VULKAN_INCLUDE_DIR}" DIRECTORY)
-endif()
-
 add_subdirectory(external)
 add_subdirectory(res)
 set_target_properties(ExternalLibs PROPERTIES FOLDER "ThirdParty")
-target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "./src/")
-target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${SHADERC_INCLUDE_DIR}")
-target_link_libraries(${CMAKE_PROJECT_NAME} PUBLIC ExternalLibs)
-target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE rhi_host)
-target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE "${SHADERC_LIBRARY}")
-if(SHADERC_RUNTIME_LIBRARY)
-    add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${SHADERC_RUNTIME_LIBRARY}"
-            "$<TARGET_FILE_DIR:${CMAKE_PROJECT_NAME}>")
+
+# The Host translation units are owned by rhi_host in both configurations.
+set(RUNTIME_SOURCES
+    src/my_vulkan/allocator/private/descriptor_pool_pages.cpp
+    src/my_vulkan/allocator/private/descriptor_set_layout_allocator.cpp
+    src/my_vulkan/allocator/private/fence_allocator.cpp
+    src/my_vulkan/allocator/private/memory_allocator.cpp
+    src/my_vulkan/allocator/private/pipeline_allocator.cpp
+    src/my_vulkan/allocator/private/pipeline_layout_allocator.cpp
+    src/my_vulkan/allocator/private/render_target_cache.cpp
+    src/my_vulkan/allocator/private/sampler_allocator.cpp
+    src/my_vulkan/allocator/private/semaphore_allocator.cpp
+    src/my_vulkan/allocator/private/shader_module_allocator.cpp
+    src/my_vulkan/command/command_buffer.cpp
+    src/my_vulkan/command/command_buffer_commands.cpp
+    src/my_vulkan/command/command_pool.cpp
+    src/my_vulkan/command/private/command.cpp
+    src/my_vulkan/command/private/stored_commands.cpp
+    src/my_vulkan/device.cpp
+    src/my_vulkan/pipeline/private/compute_shader_program.cpp
+    src/my_vulkan/pipeline/private/framebuffer_desc.cpp
+    src/my_vulkan/pipeline/private/graphics_shader_program.cpp
+    src/my_vulkan/pipeline/private/pipeline_layout.cpp
+    src/my_vulkan/pipeline/private/ray_tracing_shader_program.cpp
+    src/my_vulkan/pipeline/private/shader.cpp
+    src/my_vulkan/render_context/device_context.cpp
+    src/my_vulkan/render_context/private/frame_slot.cpp
+    src/my_vulkan/render_context/private/submission_manager.cpp
+    src/my_vulkan/resource/buffer.cpp
+    src/my_vulkan/resource/descriptor.cpp
+    src/my_vulkan/resource/image.cpp
+    src/my_vulkan/resource/private/acceleration_structure.cpp
+    src/my_vulkan/resource/private/cluster_acceleration_structure.cpp
+    src/my_vulkan/resource/private/image_storage.cpp
+    src/my_vulkan/resource/private/partitioned_acceleration_structure.cpp
+    src/my_vulkan/resource/sampler.cpp
+    src/utility/hash_util.cpp
+    src/utility/my_gui.cpp
+    src/utility/render_graph/render_graph.cpp
+    src/utility/render_graph/render_graph_instance.cpp
+    src/utility/task_scheduler.cpp
+    src/utility/utils.cpp)
+file(GLOB_RECURSE RUNTIME_HEADERS "src/my_vulkan/*.h" "src/utility/*.h")
+source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${RUNTIME_SOURCES} ${RUNTIME_HEADERS})
+add_library(learn_vulkan_runtime STATIC
+    ${RUNTIME_SOURCES} ${RUNTIME_HEADERS} src/common.h src/config.h)
+target_include_directories(learn_vulkan_runtime PUBLIC
+    src/my_vulkan
+    src/my_vulkan/command
+    src/my_vulkan/pipeline
+    src/my_vulkan/render_context
+    src/my_vulkan/resource
+    src/utility
+    src/utility/render_graph)
+target_link_libraries(learn_vulkan_runtime PUBLIC ExternalLibs rhi_host)
+if(MSVC)
+    target_compile_options(learn_vulkan_runtime PRIVATE /EHsc /utf-8)
 endif()
-macro(include_directories_by_dir source_files)
+
+if(BUILD_TESTING)
+    add_executable(learn_vulkan_tests
+        ${RHI_HOST_TEST_SOURCES}
+        src/test/acceleration_structure_gpu_layout_tests.cpp
+        src/test/buffer_allocation_tests.cpp
+        src/test/clas_buffer_test_fixture.h
+        src/test/clas_gpu_tests.cpp
+        src/test/clas_pipeline_tests.cpp
+        src/test/clas_resource_tests.cpp
+        src/test/command_buffer_tests.cpp
+        src/test/command_pool_tests.cpp
+        src/test/create_info_finalize_tests.cpp
+        src/test/descriptor_pool_tests.cpp
+        src/test/inline_execution_tests.cpp
+        src/test/main.cpp
+        src/test/partitioned_acceleration_structure_tests.cpp
+        src/test/resource_lifetime_tests.cpp
+        src/test/resource_submission_tests.cpp
+        src/test/sampler_creation_tests.cpp
+        src/test/shader_binding_tests.cpp)
+    target_link_libraries(learn_vulkan_tests PRIVATE learn_vulkan_runtime "${SHADERC_LIBRARY}")
+    target_include_directories(learn_vulkan_tests PRIVATE "${SHADERC_INCLUDE_DIR}")
     if(MSVC)
-        set(sgbd_cur_dir ${CMAKE_CURRENT_SOURCE_DIR})
-        foreach(sgbd_file ${${source_files}})
-            # Internal headers use explicit paths instead of global include directories.
-            if(sgbd_file MATCHES "/my_vulkan/[^/]+/private/")
-                continue()
-            endif()
-            string(REGEX REPLACE ${sgbd_cur_dir}/\(.*\) \\1 sgbd_fpath ${sgbd_file})
-            string(REGEX REPLACE "\(.*\)/.*" \\1 sgbd_group_name ${sgbd_fpath})
-            string(COMPARE EQUAL ${sgbd_fpath} ${sgbd_group_name} sgbd_nogroup)
-            string(REPLACE "/" "\\" sgbd_group_name ${sgbd_group_name})
-            if(sgbd_nogroup)
-                set(sgbd_group_name "\\")
-            endif(sgbd_nogroup)
-            target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${sgbd_group_name})
-        endforeach(sgbd_file)
-    endif(MSVC)
-endmacro(include_directories_by_dir)
-include_directories_by_dir(ALL_FILES)
+        target_compile_options(learn_vulkan_tests PRIVATE /EHsc /utf-8)
+    endif()
+    if(SHADERC_RUNTIME_LIBRARY)
+        add_custom_command(TARGET learn_vulkan_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${SHADERC_RUNTIME_LIBRARY}" "$<TARGET_FILE_DIR:learn_vulkan_tests>")
+    endif()
+    set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT learn_vulkan_tests)
+    add_test(NAME learn_vulkan_tests COMMAND learn_vulkan_tests)
+    option(LEARN_VULKAN_GPU_TESTS "Enable headless Vulkan 1.3 shader binding smoke tests" OFF)
+    if(LEARN_VULKAN_GPU_TESTS)
+        add_test(NAME learn_vulkan_gpu_tests COMMAND learn_vulkan_tests)
+        set_tests_properties(learn_vulkan_gpu_tests PROPERTIES
+            ENVIRONMENT "LEARN_VULKAN_GPU_TESTS=1" RUN_SERIAL TRUE)
+    endif()
+endif()
 

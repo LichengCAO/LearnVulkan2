@@ -419,19 +419,25 @@ rejection, non-main names, cross-stage identical names, all five graphics
 addition methods, invalid stage combinations, shared module handles, remapped ray
 tracing groups, selected-entry interfaces and exclusion of unused resources.
 
+CTest runs the tracked shader binding suite in `learn_vulkan_tests` by default.
+The separate `rhi_host_tests` executable is also available
+with `-DLEARN_VULKAN_BUILD_DEVICE=OFF`. Set `-DBUILD_TESTING=OFF` to omit both
+test executables.
+
 ~~~powershell
-cmake -S . -B build -DLEARN_VULKAN_GPU_TESTS=ON
-cmake --build build --config Debug --target learn_vulkan
-ctest --test-dir build -C Debug --output-on-failure
+cmake --preset vcpkg -A x64
+cmake --build build --config Debug --parallel 8
+ctest --test-dir build -C Debug --output-on-failure --no-tests=error
 ~~~
 
-GPU testing is opt-in and requires a Vulkan 1.3 graphics/compute device. Tests enable
-Khronos validation when installed, select a non-main entry from a multi-entry compute
-module and verify buffer readback over five frames and two frame slots, and read a
-pixel from an offscreen color/depth draw. No window
-or swapchain is required. When the necessary ray tracing extensions/features are
-available, an explicitly selected raygen entry in a multi-stage module also interleaves
-compute and ray tracing over five frames and two slots, checking independent bindings, resource snapshots and recycling.
-Unsupported devices explicitly skip only the ray tracing GPU smoke test.
-For an existing build, set LEARN_VULKAN_GPU_TESTS=1 in the
-process environment and run the executable.
+GPU testing is opt-in and requires a Vulkan 1.3 graphics/compute queue,
+synchronization2 and buffer device address support. Tests enable Khronos
+validation when installed. They dispatch a compute shader with the entry point
+`increment`, check buffer readback over five frames and two frame slots, and read
+a pixel from an offscreen color/depth draw. No window or swapchain is required.
+The ray tracing smoke test interleaves compute and ray generation over five
+frames and two slots, checking shader record payloads, bindings and recycling.
+It reports a skip when the ray tracing extensions or features are unavailable.
+Configure with `-DLEARN_VULKAN_GPU_TESTS=ON` to register the additional
+`learn_vulkan_gpu_tests` CTest run. For an existing build, run
+`cmake -E env LEARN_VULKAN_GPU_TESTS=1 ./bin/learn_vulkan_tests.exe`.

@@ -1003,6 +1003,11 @@ void RunBufferAllocationTests()
             invalid.SetTableCapacity(ShaderTableType::RayGeneration, 1, SIZE_MAX);
             ExpectFailure([&] { table.Create(invalid); });
             invalid = {}; invalid.SetTableCapacity(ShaderTableType::RayGeneration, 1, 0);
+            // The 64-byte raygen base alignment alone exceeds this device's stride limit.
+            auto lowStride = props; lowStride.maxShaderGroupStride = 32;
+            BufferAllocationTestProbe::SwapRtProperties(lowStride);
+            ExpectFailure([&] { table.Create(info); });
+            BufferAllocationTestProbe::SwapRtProperties(props);
             auto invalidProps = props; invalidProps.shaderGroupHandleAlignment = 3;
             BufferAllocationTestProbe::SwapRtProperties(invalidProps);
             ExpectFailure([&] { table.Create(invalid); }); BufferAllocationTestProbe::SwapRtProperties(props);

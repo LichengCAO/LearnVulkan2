@@ -35,7 +35,7 @@ message(${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders)
 foreach(SHADER ${SHADER_SOURCES})
     set(SHADER_DIR ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders)
     get_filename_component(fname ${SHADER} NAME)
-    add_custom_target(${fname}.spv  
+    add_custom_target(${fname}.spv ALL
         COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR} &&
         $ENV{VK_SDK_PATH}/Bin/glslangValidator.exe --target-env vulkan1.2 -V ${SHADER} -o ${SHADER_DIR}/${fname}.spv -g
         SOURCES ${SHADER}
@@ -43,5 +43,4 @@ foreach(SHADER ${SHADER_SOURCES})
     # message(${SHADER_DIR}/${fname}.spv)
     # add to the folder CompliedSPV in IDE explorer
     funcAddToFolder(${fname}.spv "CompliedSPV")
-    add_dependencies(${CMAKE_PROJECT_NAME} ${fname}.spv)
 endforeach()

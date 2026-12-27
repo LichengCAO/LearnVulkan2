@@ -1849,9 +1849,7 @@ namespace
 #endif // MY_VULKAN_ENABLE_RENDER_GRAPH
 }
 
-#ifdef LEARN_VULKAN_HAS_SHADER_BINDING_TESTS
 void RunShaderBindingTests();
-#endif
 
 void RunCommandBufferTests();
 void RunClasPipelineTests();
@@ -1898,9 +1896,7 @@ auto main(int argc, char** argv) -> int
 		RunSamplerCreationTests();
 		RunCommandPoolTests();
 		RunBufferAllocationTests();
-#ifdef LEARN_VULKAN_HAS_SHADER_BINDING_TESTS
 		RunShaderBindingTests();
-#endif
 		TestSubmissionFrontierPropagation();
 		TestCommandQueueRoleDeduplication();
 
