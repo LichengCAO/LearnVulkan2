@@ -139,16 +139,19 @@ SwapchainImage::~SwapchainImage()
 {
 	if (m_renderFinishedSemaphore != VK_NULL_HANDLE)
 	{
-		vkDestroySemaphore(MyDevice::GetInstance().vkDevice, m_renderFinishedSemaphore, nullptr);
+		vkDestroySemaphore(m_renderFinishedDevice, m_renderFinishedSemaphore, nullptr);
 	}
 }
 
-void SwapchainImage::_CreateRenderFinishedSemaphore()
+void SwapchainImage::_CreateRenderFinishedSemaphore(VkDevice device)
 {
 	CHECK_TRUE(m_renderFinishedSemaphore == VK_NULL_HANDLE, "Render-finished semaphore already exists!");
 	VkSemaphoreCreateInfo createInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-	VK_CHECK(vkCreateSemaphore(MyDevice::GetInstance().vkDevice, &createInfo, nullptr, &m_renderFinishedSemaphore),
+	VkSemaphore semaphore = VK_NULL_HANDLE;
+	VK_CHECK(vkCreateSemaphore(device, &createInfo, nullptr, &semaphore),
 		"Failed to create render-finished semaphore!");
+	m_renderFinishedDevice = device;
+	m_renderFinishedSemaphore = semaphore;
 }
 
 void SwapchainImage::_SetAcquireSemaphore(VkSemaphore inSemaphore)

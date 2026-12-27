@@ -59,6 +59,7 @@ set(RUNTIME_SOURCES
     src/my_vulkan/resource/private/image_storage.cpp
     src/my_vulkan/resource/private/partitioned_acceleration_structure.cpp
     src/my_vulkan/resource/sampler.cpp
+    src/my_vulkan/swapchain_owner.cpp
     src/utility/hash_util.cpp
     src/utility/my_gui.cpp
     src/utility/task_scheduler.cpp
@@ -107,7 +108,8 @@ if(LVK2_BUILD_TESTS)
         src/test/resource_lifetime_tests.cpp
         src/test/resource_submission_tests.cpp
         src/test/sampler_creation_tests.cpp
-        src/test/shader_binding_tests.cpp)
+        src/test/shader_binding_tests.cpp
+        src/test/swapchain_tests.cpp)
     target_link_libraries(learn_vulkan_tests PRIVATE LVK2::lvk2 LVK2::shader_compiler LVK2::shaderc)
     if(MSVC)
         target_compile_options(learn_vulkan_tests PRIVATE /EHsc)

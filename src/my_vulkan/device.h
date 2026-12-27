@@ -61,6 +61,7 @@ struct UserInput
 class MyDevice final
 {
 	friend struct InlineExecutionTestProbe;
+	friend struct SwapchainTestProbe;
 	friend class SubmissionManager;
 	friend class Buffer;
 	friend class CommandBuffer;
@@ -102,11 +103,19 @@ private:
 		}
 	};
 
-	struct SwapChainSupportDetails
+	struct SwapchainOwner
 	{
-		VkSurfaceCapabilitiesKHR capabilities;
-		std::vector<VkSurfaceFormatKHR> formats;
-		std::vector<VkPresentModeKHR> presentModes;
+		// Generation outlives the wrappers even when a pending replacement unwinds.
+		IntrusivePtr<VulkanDetail::SwapchainResource> generation;
+		std::vector<std::unique_ptr<SwapchainImage>> images;
+		VkExtent2D extent{};
+		VkFormat format = VK_FORMAT_UNDEFINED;
+		bool needRecreate = false;
+
+		void Replace(const MyDevice& device);
+		void Reset() noexcept;
+		auto Acquire(VkDevice device, VkSemaphore acquireSemaphore) -> SwapchainImage*;
+		void Present(const MyDevice& device, const SwapchainImage& image);
 	};
 
 private:
@@ -119,8 +128,7 @@ private:
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR };
 	vkb::Device			m_device;
 	vkb::DispatchTable	m_dispatchTable;
-	vkb::Swapchain		m_swapchain;
-	IntrusivePtr<VulkanDetail::SwapchainResource> m_swapchainResource;
+	SwapchainOwner		m_swapchain;
 	VkQueue				m_vkPresentQueue = VK_NULL_HANDLE;
 	VkQueue				m_vkGraphicsQueue = VK_NULL_HANDLE;
 	VkQueue				m_vkComputeQueue = VK_NULL_HANDLE;
@@ -129,13 +137,11 @@ private:
 	struct InlineExecution;
 	std::mutex m_inlineExecutionMutex;
 	std::unique_ptr<InlineExecution> m_inlineExecution;
-	bool				m_needRecreate = false;
 	bool				m_initialized = false;
 	bool m_clusterAccelerationStructureEnabled = false;
 	uint32_t m_clusterAccelerationStructureRevision = 0;
 	bool m_partitionedAccelerationStructureEnabled = false;
 	UserInput			m_userInput{};
-	std::vector<std::unique_ptr<SwapchainImage>> m_uptrSwapchainImages;
 	std::unique_ptr<MemoryAllocator> m_uptrMemoryAllocator;
 	std::unique_ptr<DescriptorSetLayoutAllocator> m_uptrDescriptorSetLayoutAllocator;
 	std::mutex m_renderTargetCacheMutex;
@@ -159,10 +165,6 @@ private:
 
 	std::vector<const char*> _GetInstanceRequiredExtensions() const;
 	QueueFamilyIndices		 _GetQueueFamilyIndices(VkPhysicalDevice physicalDevice) const;
-	SwapChainSupportDetails  _QuerySwapchainSupport(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface) const;
-	VkSurfaceFormatKHR		 _ChooseSwapchainFormat(const std::vector<VkSurfaceFormatKHR>& availableFormats) const;
-	VkPresentModeKHR		 _ChooseSwapchainPresentMode(const std::vector<VkPresentModeKHR>& availableModes) const;
-	VkExtent2D				 _ChooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities) const;
 
 	void _InitVolk();
 	void _InitGLFW();
@@ -188,8 +190,8 @@ private:
     void _DestroyShaderModuleAllocator();
     // Caller serializes this shared cache with Program creation and Device teardown.
     void _GetOrCreateShaderModule(ShaderModule& outModule, const ShaderModuleCreateInfo& inCreateInfo);
-	void _CreateSwapchain(VkSwapchainKHR inOldSwapchain = VK_NULL_HANDLE);
-	void _DestroySwapchain();
+	void _CreateSwapchain();
+	void _DestroySwapchain() noexcept;
 	void _CreateMemoryAllocator();
 	void _DestroyMemoryAllocator();
 	void _CreateSamplerAllocator();
@@ -202,12 +204,6 @@ private:
 	void _AddRayQueryExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const;
 	void _AddBindlessExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const;
 
-	// get VkImages in current swapchain
-	void _GetVkSwapchainImages(std::vector<VkImage>& _vkImages) const;
-
-	// update m_uptrSwapchainImages
-	void _UpdateSwapchainImages();
-
 public:
 	GLFWwindow*			pWindow = nullptr;
 	VkInstance			vkInstance = VK_NULL_HANDLE;
@@ -215,7 +211,6 @@ public:
 	VkPhysicalDevice	vkPhysicalDevice = VK_NULL_HANDLE;
 	VkDevice			vkDevice = VK_NULL_HANDLE;
 	QueueFamilyIndices	queueFamilyIndices{};
-	VkSwapchainKHR		vkSwapchain = VK_NULL_HANDLE;
 	
 	~MyDevice();
 
@@ -223,24 +218,26 @@ public:
 	
 	void Destroy();
 	
+	// Serialize swapchain access, resize callbacks and final generation release.
+	// Acquired image pointers are borrowed until replacement or teardown.
 	void RecreateSwapchain();
 	
 	auto GetNextAvailableSwapchainImage(VkSemaphore acquireSemaphore) -> SwapchainImage*;
 	void PresentSwapchainImage(const SwapchainImage& inImage);
 	
-	bool NeedRecreateSwapchain() const;
+	auto NeedRecreateSwapchain() const -> bool;
 	
 	bool NeedCloseWindow() const;
 	
 	void StartFrame() const;
 	
-	VkExtent2D GetSwapchainExtent() const;
+	auto GetSwapchainExtent() const -> VkExtent2D;
 	
 	VkFormat FindSupportFormat(const std::vector<VkFormat>& candidates, VkImageTiling tilling, VkFormatFeatureFlags features) const;
 	
 	VkFormat GetDepthFormat() const;
 	
-	VkFormat GetSwapchainFormat() const;
+	auto GetSwapchainFormat() const -> VkFormat;
 	
 	UserInput GetUserInput() const;
 

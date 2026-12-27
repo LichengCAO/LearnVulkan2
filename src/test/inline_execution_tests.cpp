@@ -245,19 +245,21 @@ struct InlineExecutionTestProbe
         Scope scope;
         auto& device = scope.device;
         const ScopedFunction presentQueue(device.m_vkPresentQueue, device.m_vkGraphicsQueue);
-        const ScopedFunction swapchain(device.vkSwapchain, Handle<VkSwapchainKHR>(30));
+        const ScopedFunction swapchain(device.m_swapchain.generation,
+            MakeIntrusive<VulkanDetail::SwapchainResource>(Handle<VkSwapchainKHR>(30), [](VkSwapchainKHR) {}));
         const ScopedFunction<PFN_vkQueuePresentKHR> nativePresent(vkQueuePresentKHR, Present);
         const ScopedFunction<PFN_vkDestroySemaphore> destroySemaphore(vkDestroySemaphore, DestroySemaphore);
-        auto restoreImages = [previous = std::move(device.m_uptrSwapchainImages)](MyDevice* owner) mutable {
-            owner->m_uptrSwapchainImages = std::move(previous);
+        auto restoreImages = [previous = std::move(device.m_swapchain.images)](MyDevice* owner) mutable {
+            owner->m_swapchain.images = std::move(previous);
         };
         const std::unique_ptr<MyDevice, decltype(restoreImages)> imageScope(&device, std::move(restoreImages));
         auto ownedImage = std::unique_ptr<SwapchainImage>(new SwapchainImage(0));
         auto& image = *ownedImage;
+        image.m_renderFinishedDevice = device.vkDevice;
         image.m_renderFinishedSemaphore = Handle<VkSemaphore>(31);
         image._SetAcquireSemaphore(Handle<VkSemaphore>(32));
         image._CommitAcquireWait();
-        device.m_uptrSwapchainImages.push_back(std::move(ownedImage));
+        device.m_swapchain.images.push_back(std::move(ownedImage));
 
         SubmissionManager graphics;
         SubmissionManager transfer;

@@ -208,13 +208,6 @@ references can keep both native objects and allocation alive. View creation uses
 the parent resource's saved VkDevice and publishes complete metadata and resource
 ownership together; a failed request preserves prior cached entries.
 
-Private swapchain import also requires an empty target. Its native image is
-borrowed: it has no VMA allocation and is never passed to vkDestroyImage. It
-retains its swapchain generation; replacing the swapchain releases old wrappers,
-while surviving views retain the old generation. Native replacement passes the
-previous native swapchain to Vulkan. Acquire, present and semaphore management
-continue to apply to the current generation with their existing contracts.
-
 After Device initialization, independent ordinary Images may create, cache views
 and release concurrently. Callers exclude conflicting access to one Image/view
 cache and one ImageView wrapper. Independent copied view values can be released
@@ -224,6 +217,40 @@ release still require coordination of their related shared state. Keep Device
 and allocator alive through every resource reference, exclude teardown/recreation
 from related operations, and complete GPU uses before the final native release.
 No Image/view release waits for GPU completion implicitly.
+
+### Swapchain generations
+
+`MyDevice` owns the GLFW window, surface, device and queues. Its private
+`SwapchainOwner` holds the current generation, imported image wrappers, extent,
+format and resize flag. The generation is the sole owner of the native
+`VkSwapchainKHR`. It destroys the handle on its creating device at final
+release. The public `vkSwapchain` field has been removed. Use the existing
+acquire, present, extent and format methods on `MyDevice`.
+
+An acquired `SwapchainImage*` is borrowed. Finish the frame before recreation.
+Each wrapper owns its render-finished semaphore and borrows the acquire
+semaphore. Private import requires an empty target. The imported image retains
+the generation, has no VMA allocation and never calls `vkDestroyImage`.
+A copied `ImageView` or retained image resource
+can keep an old generation alive after the wrappers are gone. Only images
+from the current generation can be acquired or presented.
+
+`RecreateSwapchain()` waits for a nonzero framebuffer size and performs the
+existing device idle wait. If surface queries fail, the chosen extent is zero
+or opaque alpha is unsupported, the current generation stays in place with
+recreation still requested. The owner keeps the previous generation alive
+through native creation and passes its handle as `oldSwapchain`. Vulkan can
+retire that handle even if creation fails. Once passed to Vulkan it cannot
+be reused for acquisition or another replacement. A new generation becomes
+current only after image enumeration, imports and semaphore creation succeed.
+Failure after native creation releases the incomplete wrappers and the new
+generation synchronously. Retry recreation before acquiring again.
+
+Serialize resize callbacks, swapchain operations and final generation release.
+Presentation takes the same native queue lock as submissions on aliased roles.
+Release retained resources and finish GPU uses before Device teardown. Teardown
+clears the wrappers and their semaphores before dropping the current generation
+reference, all while the device and surface are live. It adds no GPU wait.
 
 ## BLAS ownership
 

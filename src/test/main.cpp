@@ -2066,6 +2066,7 @@ void RunRenderPassFinalizeTests();
 void RunResourceLifetimeTests();
 void RunResourceSubmissionTests();
 void RunInlineExecutionTests();
+void RunSwapchainTests();
 void RunDescriptorPoolTests();
 auto RunDescriptorPoolFatalCase(std::string_view argument) -> int;
 void RunSamplerCreationTests();
@@ -2081,6 +2082,13 @@ auto main(int argc, char** argv) -> int
 	}
 	try
 	{
+		if (argc == 2 && std::string_view(argv[1]) == "--swapchain")
+		{
+			RunSwapchainTests();
+			RunInlineExecutionTests();
+			std::cout << "Swapchain and inline execution tests passed." << std::endl;
+			return EXIT_SUCCESS;
+		}
 		RunGraphicsPipelineAllocatorTests();
 		if (argc == 2 && std::string_view(argv[1]) == "--graphics-pipeline-allocator")
 		{
@@ -2114,6 +2122,7 @@ auto main(int argc, char** argv) -> int
 		RunResourceLifetimeTests();
 		RunResourceSubmissionTests();
 		RunInlineExecutionTests();
+		RunSwapchainTests();
 		RunDescriptorPoolTests();
 		RunSamplerCreationTests();
 		RunCommandPoolTests();

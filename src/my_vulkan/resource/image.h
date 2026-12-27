@@ -223,16 +223,18 @@ class SwapchainImage final : public Image
 	friend class MyDevice;
 	friend class DeviceContext;
 	friend struct InlineExecutionTestProbe;
+	friend struct SwapchainTestProbe;
 
 private:
 	uint32_t m_index;
 	// Borrowed from the acquire call; the swapchain image does not own it.
 	VkSemaphore m_acquireSemaphore = VK_NULL_HANDLE;
+	VkDevice m_renderFinishedDevice = VK_NULL_HANDLE;
 	VkSemaphore m_renderFinishedSemaphore = VK_NULL_HANDLE;
 	bool m_acquireWaitSubmitted = false;
 
 	void _SetAcquireSemaphore(VkSemaphore inSemaphore);
-	void _CreateRenderFinishedSemaphore();
+	void _CreateRenderFinishedSemaphore(VkDevice device);
 	void _CommitAcquireWait();
 	void _MarkPresented();
 	explicit SwapchainImage(uint32_t inIndex);

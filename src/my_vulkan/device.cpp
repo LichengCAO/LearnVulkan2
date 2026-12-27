@@ -99,70 +99,6 @@ MyDevice::QueueFamilyIndices MyDevice::_GetQueueFamilyIndices(VkPhysicalDevice p
 	return indices;
 }
 
-MyDevice::SwapChainSupportDetails MyDevice::_QuerySwapchainSupport(VkPhysicalDevice phyiscalDevice, VkSurfaceKHR surface) const
-{
-	SwapChainSupportDetails res;
-
-	vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phyiscalDevice, surface, &res.capabilities);
-
-	uint32_t formatCnt = 0;
-	vkGetPhysicalDeviceSurfaceFormatsKHR(phyiscalDevice, surface, &formatCnt, nullptr);
-	if (formatCnt != 0) {
-		res.formats.resize(formatCnt);
-		vkGetPhysicalDeviceSurfaceFormatsKHR(phyiscalDevice, surface, &formatCnt, res.formats.data());
-	}
-
-	uint32_t modeCnt = 0;
-	vkGetPhysicalDeviceSurfacePresentModesKHR(phyiscalDevice, surface, &modeCnt, nullptr);
-	if (modeCnt != 0) {
-		res.presentModes.resize(modeCnt);
-		vkGetPhysicalDeviceSurfacePresentModesKHR(phyiscalDevice, surface, &modeCnt, res.presentModes.data());
-	}
-	return res;
-}
-
-VkSurfaceFormatKHR MyDevice::_ChooseSwapchainFormat(const std::vector<VkSurfaceFormatKHR>& availableFormats) const
-{
-	for (const auto& availableFormat : availableFormats) 
-	{
-		if (availableFormat.format == VK_FORMAT_B8G8R8A8_SRGB && availableFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) 
-		{
-			return availableFormat;
-		}
-	}
-	return availableFormats[0];
-}
-
-VkPresentModeKHR MyDevice::_ChooseSwapchainPresentMode(const std::vector<VkPresentModeKHR>& availableModes) const
-{
-	for (const auto& availableMode : availableModes) 
-	{
-		if (availableMode == VK_PRESENT_MODE_MAILBOX_KHR) 
-		{
-			return availableMode;
-		}
-	}
-	return VK_PRESENT_MODE_FIFO_KHR;
-}
-
-VkExtent2D MyDevice::_ChooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities) const
-{
-	if (capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) 
-	{
-		return capabilities.currentExtent;
-	}
-	int width, height;
-	glfwGetFramebufferSize(pWindow, &width, &height);
-	VkExtent2D res{
-		static_cast<uint32_t>(width),
-		static_cast<uint32_t>(height)
-	};
-
-	res.width = std::clamp(res.width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width);
-	res.height = std::clamp(res.height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height);
-	return res;
-}
-
 void MyDevice::_InitVolk()
 {
 	VK_CHECK(volkInitialize(), "Failed to initialize volk!");
@@ -356,41 +292,9 @@ void MyDevice::_CreateLogicalDevice()
 	m_partitionedAccelerationStructureEnabled = enablePartitionedAccelerationStructure;
 }
 
-void MyDevice::_CreateSwapchain(VkSwapchainKHR inOldSwapchain)
+void MyDevice::_CreateSwapchain()
 {
-	SwapChainSupportDetails swapChainSupport = _QuerySwapchainSupport(vkPhysicalDevice, vkSurface);
-	uint32_t imageCnt = swapChainSupport.capabilities.minImageCount + 1;
-	VkSurfaceFormatKHR surfaceFormat = _ChooseSwapchainFormat(swapChainSupport.formats);
-	VkPresentModeKHR presentMode = _ChooseSwapchainPresentMode(swapChainSupport.presentModes);
-	VkExtent2D extent = _ChooseSwapchainExtent(swapChainSupport.capabilities);
-	vkb::SwapchainBuilder swapchainBuilder{ m_device };
-	swapchainBuilder.set_old_swapchain(inOldSwapchain);
-	swapchainBuilder.set_desired_format(surfaceFormat);
-	swapchainBuilder.set_desired_present_mode(presentMode);
-	swapchainBuilder.set_composite_alpha_flags(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
-	swapchainBuilder.set_desired_min_image_count(imageCnt);
-	swapchainBuilder.set_desired_extent(extent.width, extent.height);
-	swapchainBuilder.set_image_array_layer_count(1);
-	auto swapchainBuilderReturn = swapchainBuilder.build();
-	if (!swapchainBuilderReturn)
-	{
-		throw std::runtime_error(swapchainBuilderReturn.error().message());
-	}
-	m_swapchain = swapchainBuilderReturn.value();
-	vkSwapchain = m_swapchain.swapchain;
-	try
-	{
-		m_swapchainResource = MakeIntrusive<VulkanDetail::SwapchainResource>(vkSwapchain,
-			[device = vkDevice](VkSwapchainKHR inSwapchain) { vkDestroySwapchainKHR(device, inSwapchain, nullptr); });
-	}
-	catch (...)
-	{
-		vkb::destroy_swapchain(m_swapchain);
-		vkSwapchain = VK_NULL_HANDLE;
-		throw;
-	}
-	m_needRecreate = false;
-	_UpdateSwapchainImages();
+	m_swapchain.Replace(*this);
 }
 
 void MyDevice::RecreateSwapchain()
@@ -404,73 +308,22 @@ void MyDevice::RecreateSwapchain()
 		glfwWaitEvents();
 	}
 	WaitIdle();
-	const auto oldSwapchain = m_swapchainResource;
-	_DestroySwapchain();
-	_CreateSwapchain(oldSwapchain ? oldSwapchain->GetHandle() : VK_NULL_HANDLE);
+	_CreateSwapchain();
 }
 
 auto MyDevice::GetNextAvailableSwapchainImage(VkSemaphore acquireSemaphore) -> SwapchainImage*
 {
-	CHECK_TRUE(acquireSemaphore != VK_NULL_HANDLE, "Swapchain acquire semaphore is invalid!");
-	uint32_t imageIndex = 0;
-	const VkResult result = vkAcquireNextImageKHR(
-		vkDevice, vkSwapchain, UINT64_MAX, acquireSemaphore, VK_NULL_HANDLE, &imageIndex);
-	if (result == VK_ERROR_OUT_OF_DATE_KHR)
-	{
-		m_needRecreate = true;
-		return nullptr;
-	}
-	if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
-	{
-		throw std::runtime_error("Failed to acquire swap chain image!");
-	}
-	if (result == VK_SUBOPTIMAL_KHR)
-	{
-		m_needRecreate = true;
-	}
-	CHECK_TRUE(imageIndex < m_uptrSwapchainImages.size(), "Acquired swapchain image index is out of range!");
-	SwapchainImage* image = m_uptrSwapchainImages[imageIndex].get();
-	image->_SetAcquireSemaphore(acquireSemaphore);
-	return image;
+	return m_swapchain.Acquire(vkDevice, acquireSemaphore);
 }
 
 void MyDevice::PresentSwapchainImage(const SwapchainImage& image)
 {
-	const auto iter = std::find_if(m_uptrSwapchainImages.begin(), m_uptrSwapchainImages.end(),
-		[&image](const std::unique_ptr<SwapchainImage>& current) { return current.get() == &image; });
-	CHECK_TRUE(iter != m_uptrSwapchainImages.end(), "Presented image is not in the current swapchain!");
-	CHECK_TRUE(image.m_acquireSemaphore != VK_NULL_HANDLE && image.m_acquireWaitSubmitted,
-		"Swapchain acquire wait must be submitted before present!");
-	const uint32_t imageIdx = image.GetIndex();
-	const VkSemaphore renderFinished = image.GetRenderFinishedSemaphore();
-	VkSwapchainKHR swapChains[] = { vkSwapchain };
-	VkPresentInfoKHR presentInfo{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
-	presentInfo.waitSemaphoreCount = 1;
-	presentInfo.pWaitSemaphores = &renderFinished;
-	presentInfo.swapchainCount = 1;
-	presentInfo.pSwapchains = swapChains;
-	presentInfo.pImageIndices = &imageIdx;
-	presentInfo.pResults = nullptr;
-
-	VkResult result;
-	{
-		auto queueLock = _AcquireQueueHostLock(m_vkPresentQueue);
-		result = vkQueuePresentKHR(m_vkPresentQueue, &presentInfo);
-	}
-	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) 
-	{
-		m_needRecreate = true;
-	}
-	else if (result != VK_SUCCESS) 
-	{
-		throw std::runtime_error("Failed to present swapchain!");
-	}
-	const_cast<SwapchainImage&>(image)._MarkPresented();
+	m_swapchain.Present(*this, image);
 }
 
-bool MyDevice::NeedRecreateSwapchain() const
+auto MyDevice::NeedRecreateSwapchain() const -> bool
 {
-	return m_needRecreate;
+	return m_swapchain.needRecreate;
 }
 
 bool MyDevice::NeedCloseWindow() const
@@ -483,19 +336,9 @@ void MyDevice::StartFrame() const
 	glfwPollEvents();
 }
 
-void MyDevice::_DestroySwapchain()
+void MyDevice::_DestroySwapchain() noexcept
 {
-	for (auto& uptrImage : m_uptrSwapchainImages)
-	{
-		if (uptrImage.get() != nullptr)
-		{
-			uptrImage.reset();
-		}
-	}
-	m_uptrSwapchainImages.clear();
-	m_swapchainResource.reset();
-	vkSwapchain = VK_NULL_HANDLE;
-	m_swapchain = {};
+	m_swapchain.Reset();
 }
 
 void MyDevice::_CreateMemoryAllocator()
@@ -628,39 +471,7 @@ void MyDevice::_AddBindlessExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _s
 	_selector.add_required_extension_features(vulkan12Featrues);
 }
 
-void MyDevice::_GetVkSwapchainImages(std::vector<VkImage>& _vkImages) const
-{
-	uint32_t uImageCount = 0;
-	_vkImages.clear();
-	vkGetSwapchainImagesKHR(vkDevice, vkSwapchain, &uImageCount, nullptr);
-	_vkImages.resize(static_cast<size_t>(uImageCount));
-	vkGetSwapchainImagesKHR(vkDevice, vkSwapchain, &uImageCount, _vkImages.data());
-}
-
-void MyDevice::_UpdateSwapchainImages()
-{
-	std::vector<VkImage> vkImages;
-	for (std::unique_ptr<SwapchainImage>& uptrImage : m_uptrSwapchainImages)
-	{
-		if (uptrImage.get() != nullptr)
-		{
-			uptrImage.reset();
-		}
-	}
-	_GetVkSwapchainImages(vkImages);
-
-	m_uptrSwapchainImages.resize(vkImages.size());
-	for (size_t i = 0; i < vkImages.size(); ++i)
-	{
-		std::unique_ptr<SwapchainImage>& uptrImage = m_uptrSwapchainImages[i];
-		uptrImage = std::unique_ptr<SwapchainImage>(new SwapchainImage(static_cast<uint32_t>(i)));
-		uptrImage->_ImportSwapchain(vkImages[i], m_swapchain.image_usage_flags,
-			m_swapchain.image_format, m_swapchain.extent, m_swapchainResource);
-		uptrImage->_CreateRenderFinishedSemaphore();
-	}
-}
-
-VkExtent2D MyDevice::GetSwapchainExtent() const
+auto MyDevice::GetSwapchainExtent() const -> VkExtent2D
 {
 	return m_swapchain.extent;
 }
@@ -674,9 +485,9 @@ VkFormat MyDevice::GetDepthFormat() const
 	);
 }
 
-VkFormat MyDevice::GetSwapchainFormat() const
+auto MyDevice::GetSwapchainFormat() const -> VkFormat
 {
-	return m_swapchain.image_format;
+	return m_swapchain.format;
 }
 
 VkFormat MyDevice::FindSupportFormat(const std::vector<VkFormat>& candidates, VkImageTiling tilling, VkFormatFeatureFlags features) const
@@ -834,8 +645,8 @@ void MyDevice::Create()
 	_CreatePipelineLayoutAllocator();
 	_CreatePipelineAllocators();
     _CreateShaderModuleAllocator();
-	_CreateSwapchain();
 	_CreateDescriptorSetLayoutAllocator();
+	_CreateSwapchain();
 	m_initialized = true;
 }
 
@@ -1744,7 +1555,7 @@ MyDevice& MyDevice::GetInstance()
 void MyDevice::OnFramebufferResized(GLFWwindow* _pWindow, int width, int height)
 {
 	auto mydevice = reinterpret_cast<MyDevice*>(glfwGetWindowUserPointer(_pWindow));
-	mydevice->m_needRecreate = true;
+	mydevice->m_swapchain.needRecreate = true;
 }
 
 void MyDevice::CursorPosCallBack(GLFWwindow* _pWindow, double _xPos, double _yPos)
