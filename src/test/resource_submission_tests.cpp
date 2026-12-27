@@ -83,7 +83,14 @@ struct ResourceSubmissionTestProbe
 
     struct GraphSubmissionTrace
     {
-        using Command = std::variant<std::string_view, VkBufferMemoryBarrier, VkImageMemoryBarrier>;
+        struct RenderPassBegin
+        {
+            VkFramebuffer framebuffer;
+            VkExtent2D extent;
+            float clearRed;
+        };
+
+        using Command = std::variant<std::string_view, VkBufferMemoryBarrier, VkImageMemoryBarrier, RenderPassBegin>;
 
         struct Event
         {
@@ -203,14 +210,14 @@ struct ResourceSubmissionTestProbe
         PFN_vkCreateRenderPass createRenderPass = vkCreateRenderPass;
         std::unique_ptr<VulkanDetail::RenderTargetCache> cache;
 
-        RenderPreparationScope()
+        explicit RenderPreparationScope(PFN_vkCreateRenderPass inCreate = _StopRenderPassPreparation)
         {
             auto& instance = MyDevice::GetInstance();
             cache = std::move(instance.m_uptrRenderTargetCache);
             instance.m_uptrRenderTargetCache = std::make_unique<VulkanDetail::RenderTargetCache>();
             instance.m_uptrRenderTargetCache->Create(instance.GetVkDevice());
             renderPassPreparationCalls = 0;
-            vkCreateRenderPass = _StopRenderPassPreparation;
+            vkCreateRenderPass = inCreate;
         }
         RenderPreparationScope(const RenderPreparationScope&) = delete;
         auto operator=(const RenderPreparationScope&) -> RenderPreparationScope& = delete;
@@ -222,6 +229,56 @@ struct ResourceSubmissionTestProbe
             vkCreateRenderPass = createRenderPass;
         }
     };
+
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+    struct GraphRenderingScope
+    {
+        static auto VKAPI_PTR _CreateRenderPass(VkDevice, const VkRenderPassCreateInfo*,
+            const VkAllocationCallbacks*, VkRenderPass* outPass) -> VkResult
+        {
+            static uintptr_t next = 600;
+            *outPass = reinterpret_cast<VkRenderPass>(++next);
+            return VK_SUCCESS;
+        }
+
+        static auto VKAPI_PTR _CreateFramebuffer(VkDevice, const VkFramebufferCreateInfo*,
+            const VkAllocationCallbacks*, VkFramebuffer* outFramebuffer) -> VkResult
+        {
+            static uintptr_t next = 700;
+            *outFramebuffer = reinterpret_cast<VkFramebuffer>(++next);
+            return VK_SUCCESS;
+        }
+
+        static void VKAPI_PTR _BeginRenderPass(VkCommandBuffer inBuffer,
+            const VkRenderPassBeginInfo* inInfo, VkSubpassContents)
+        {
+            CHECK_TRUE(inInfo->clearValueCount == 1, "Each traced managed pass must clear one color attachment!");
+            graphTrace->Record(inBuffer, {GraphSubmissionTrace::RenderPassBegin{
+                inInfo->framebuffer, inInfo->renderArea.extent, inInfo->pClearValues[0].color.float32[0]}});
+        }
+
+        static void VKAPI_PTR _DestroyFramebuffer(VkDevice, VkFramebuffer, const VkAllocationCallbacks*) {}
+        static void VKAPI_PTR _DestroyRenderPass(VkDevice, VkRenderPass, const VkAllocationCallbacks*) {}
+        static void VKAPI_PTR _EndRenderPass(VkCommandBuffer) {}
+
+        PFN_vkCreateFramebuffer createFramebuffer = std::exchange(vkCreateFramebuffer, _CreateFramebuffer);
+        PFN_vkDestroyFramebuffer destroyFramebuffer = std::exchange(vkDestroyFramebuffer, _DestroyFramebuffer);
+        PFN_vkDestroyRenderPass destroyRenderPass = std::exchange(vkDestroyRenderPass, _DestroyRenderPass);
+        PFN_vkCmdBeginRenderPass begin = std::exchange(vkCmdBeginRenderPass, _BeginRenderPass);
+        PFN_vkCmdEndRenderPass end = std::exchange(vkCmdEndRenderPass, _EndRenderPass);
+        std::optional<RenderPreparationScope> cache{std::in_place, _CreateRenderPass};
+
+        ~GraphRenderingScope()
+        {
+            cache.reset();
+            vkCmdEndRenderPass = end;
+            vkCmdBeginRenderPass = begin;
+            vkDestroyRenderPass = destroyRenderPass;
+            vkDestroyFramebuffer = destroyFramebuffer;
+            vkCreateFramebuffer = createFramebuffer;
+        }
+    };
+#endif
 
     static void _CheckAlive()
     {
@@ -802,6 +859,197 @@ struct ResourceSubmissionTestProbe
         context->Wait(computeFence);
         CHECK_TRUE(hooks.state.waitCount == 2, "Each graph submission must use its caller's completion fence!");
         context->EndFrame();
+    }
+
+    static void RenderGraphRefreshesExecutionBindings()
+    {
+        ClasBufferTestFixture::Run([]
+        {
+            int destroyed = 0;
+            HookScope hooks(destroyed);
+            // The allocation fixture owns the destruction hook for these VMA images.
+            vkDestroyImage = hooks.destroyImage;
+            NativeRecordingScope recording({.graphicsFamily = GRAPHICS_FAMILY, .graphicsAndComputeFamily = COMPUTE_FAMILY});
+            GraphTraceScope trace;
+            GraphRenderingScope rendering;
+
+            RenderGraph graph;
+            RenderGraph::ImageInfo internal;
+            internal.CustomizeSize2D(16, 16);
+            internal.CustomizeFormat(VK_FORMAT_R8G8B8A8_UNORM);
+            graph.AddImage("internal", internal);
+            RenderGraph::ImageInfo external;
+            external.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+            graph.AddImage("import", external);
+            constexpr float defaultRed = 0.25f;
+            RenderGraph::AttachmentInfo color;
+            color.SetLoadStoreOperations(VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+            color.SetClearColor({{defaultRed, 0.0f, 0.0f, 1.0f}});
+            RenderGraph::RenderPassInfo drawInternal, drawExternal;
+            drawInternal.AddColorAttachment(0, "internal", color);
+            drawExternal.AddColorAttachment(0, "import", color);
+            graph.AddPass("draw_internal", drawInternal);
+            graph.AddPass("draw_external", drawExternal);
+            RenderGraph::ComputePassInfo consume;
+            consume.SetNeverCull();
+            consume.AddSampledImage("internal", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+            graph.AddPass("consume", consume);
+            graph.Build();
+
+            RenderGraphInstance instance(graph);
+            std::array<Image, 2> imports;
+            for (uint32_t index = 0; index < imports.size(); ++index)
+            {
+                ImageCreateInfo info;
+                info.SetUsage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                info.CustomizeFormat(VK_FORMAT_R8G8B8A8_UNORM);
+                info.CustomizeSize2D(8 + index * 4, 8);
+                imports[index].Create(info);
+            }
+
+            auto first = _Context();
+            auto second = _Context();
+            first->StartFrame();
+            second->StartFrame();
+            std::array<HostFence, 2> graphicsFences, computeFences;
+            std::array<QueueDependency, 2> acquires;
+            size_t passCalls = 0;
+            VkFramebuffer internalFramebuffer = VK_NULL_HANDLE;
+            std::array<VkFramebuffer, 2> externalFramebuffers{};
+            VkImage internalImage = VK_NULL_HANDLE;
+
+            for (size_t frame = 0; frame < 3; ++frame)
+            {
+                const size_t index = frame % imports.size();
+                DeviceContext& context = index == 0 ? *first : *second;
+                Image& image = imports[index];
+                const VkImageLayout entering = frame < imports.size() ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+                const VkImageLayout leaving = index == 0 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                const std::string_view callback = index == 0 ? "first context" : "second context";
+                RenderGraphInstance::ExecuteInfo execute;
+                execute.SetDeviceContext(context);
+                execute.SetGraphicsCompletionFence(graphicsFences[index]);
+                execute.SetComputeCompletionFence(computeFences[index]);
+
+                RenderGraphInstance::PassInfo pass;
+                pass.SetProcess([&](RenderGraphInstance::ExecutionContext& inContext)
+                {
+                    const auto handle = inContext.ResolveImage("internal")->GetVkImage();
+                    CHECK_TRUE(handle != VK_NULL_HANDLE && (internalImage == VK_NULL_HANDLE || internalImage == handle),
+                        "All executions of this instance must resolve the same internal image!");
+                    internalImage = handle;
+                    ++passCalls;
+                });
+                if (index == 0) pass.CustomizeColorClearValue(0, {{0.75f, 0.0f, 0.0f, 1.0f}});
+                execute.SetUpPass("draw_internal", pass);
+                pass = {};
+                pass.SetProcess([&](RenderGraphInstance::ExecutionContext& inContext)
+                {
+                    CHECK_TRUE(inContext.ResolveImage("import") == &image,
+                        "The callback must resolve this execution's external image!");
+                    ++passCalls;
+                });
+                execute.SetUpPass("draw_external", pass);
+                pass.SetProcess([&, callback](RenderGraphInstance::ExecutionContext& inContext)
+                {
+                    ++passCalls;
+                    inContext.RecordCommands([callback](CommandBuffer& inCommands)
+                    {
+                        inCommands.AppendCommand([callback](VkCommandBuffer inBuffer)
+                            { graphTrace->Record(inBuffer, {callback}); });
+                    });
+                });
+                execute.SetUpPass("consume", pass);
+
+                _CheckGraphPreflightRejected(instance, execute, passCalls);
+                RenderGraphInstance::ExternalImageInfo binding{
+                    .pImage = &image, .enteringLayout = entering, .leavingLayout = leaving};
+                auto invalid = execute;
+                auto invalidBinding = binding;
+                invalidBinding.leavingStage = VkPipelineStageFlags2{1} << 63;
+                invalid.SetUpExternalImage("import", invalidBinding);
+                _CheckGraphPreflightRejected(instance, invalid, passCalls);
+
+                context.SubmitQueue(QueueFamilyType::TRANSFER, SubmissionSyncInfo{}.AddSignalQueueDependency(acquires[index]));
+                const size_t signalSubmit = trace.trace.submits.size() - 1;
+                binding.pAcquireDependency = &acquires[index];
+                execute.SetUpExternalImage("import", binding);
+
+                const size_t firstEvent = trace.trace.events.size();
+                const size_t waits = hooks.state.waitCount;
+                const size_t earlierPassCalls = passCalls;
+                try { instance.Execute(execute); }
+                catch (...)
+                {
+                    context.SubmitQueue(QueueFamilyType::TRANSFER, SubmissionSyncInfo{}.AddWaitQueueDependency(acquires[index]));
+                    throw;
+                }
+                const bool submittedWithoutWaiting = hooks.state.waitCount == waits && hooks.state.idleCount == 0;
+                const bool usedCompletionFences = graphicsFences[index].HasUnconsumedSubmission() &&
+                    computeFences[index].HasUnconsumedSubmission();
+                context.Wait(graphicsFences[index]);
+                context.Wait(computeFences[index]);
+                CHECK_TRUE(passCalls == earlierPassCalls + 3 && submittedWithoutWaiting && usedCompletionFences,
+                    "Each successful execute must call its passes once and submit without waiting!");
+
+                size_t graphicsSubmit = SIZE_MAX, computeSubmit = SIZE_MAX;
+                size_t internalBegins = 0, externalBegins = 0;
+                bool hasEnteringTransition = false, hasLeavingTransition = false, hasInternalAcquire = false;
+                for (const auto& event : std::span(trace.trace.events).subspan(firstEvent))
+                {
+                    if (const auto* begin = std::get_if<GraphSubmissionTrace::RenderPassBegin>(&event.command))
+                    {
+                        if (begin->extent.width == 16)
+                        {
+                            ++internalBegins;
+                            graphicsSubmit = event.submit;
+                            CHECK_TRUE(begin->clearRed == (index == 0 ? 0.75f : defaultRed),
+                                "Internal clear values must refresh and restore the default between executions!");
+                            CHECK_TRUE(internalFramebuffer == VK_NULL_HANDLE || begin->framebuffer == internalFramebuffer,
+                                "The Device cache must reuse the same framebuffer for this internal attachment!");
+                            internalFramebuffer = begin->framebuffer;
+                        }
+                        else
+                        {
+                            ++externalBegins;
+                            CHECK_TRUE(begin->extent.width == image.GetImageInformation().width && begin->extent.height == 8,
+                                "The external render area must match this execution's attachment!");
+                            externalFramebuffers[index] = begin->framebuffer;
+                            CHECK_TRUE(trace.trace.WaitStages(signalSubmit, event.submit) == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                "The imported image must wait for the signal from the selected context!");
+                        }
+                    }
+                    if (const auto* barrier = std::get_if<VkImageMemoryBarrier>(&event.command))
+                    {
+                        if (barrier->image == image.GetVkImage())
+                        {
+                            hasEnteringTransition |= barrier->oldLayout == entering && barrier->newLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                            hasLeavingTransition |= barrier->oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && barrier->newLayout == leaving;
+                        }
+                        if (barrier->image == internalImage)
+                        {
+                            hasInternalAcquire |= barrier->srcQueueFamilyIndex == GRAPHICS_FAMILY &&
+                                barrier->dstQueueFamilyIndex == COMPUTE_FAMILY &&
+                                barrier->newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                                (barrier->dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0;
+                        }
+                    }
+                    if (const auto* name = std::get_if<std::string_view>(&event.command); name && *name == callback)
+                        computeSubmit = event.submit;
+                }
+                CHECK_TRUE(internalBegins == 1 && externalBegins == 1 && hasEnteringTransition && hasLeavingTransition,
+                    "Each execution must render both passes and record the current import's entry and exit layouts!");
+                CHECK_TRUE(hasInternalAcquire && graphicsSubmit != SIZE_MAX && computeSubmit != SIZE_MAX &&
+                    trace.trace.WaitStages(graphicsSubmit, computeSubmit) != 0,
+                    "The current compute callback must depend on this execution's graphics producer!");
+            }
+
+            CHECK_TRUE(externalFramebuffers[0] != VK_NULL_HANDLE && externalFramebuffers[1] != VK_NULL_HANDLE &&
+                externalFramebuffers[0] != externalFramebuffers[1],
+                "Distinct external attachments must select distinct framebuffers!");
+            first->EndFrame();
+            second->EndFrame();
+        });
     }
 
     static void _ExecuteRecordedGraph(const RenderGraph& inGraph, std::span<const std::string_view> inPasses)
@@ -1530,6 +1778,7 @@ void RunResourceSubmissionTests()
     ResourceSubmissionTestProbe::RenderGraphPreflightsContextAndFences();
     ResourceSubmissionTestProbe::RenderGraphPreflightsExternalBuffersAndDependencies();
     ResourceSubmissionTestProbe::RenderGraphUsesCallerContext();
+    ResourceSubmissionTestProbe::RenderGraphRefreshesExecutionBindings();
     ResourceSubmissionTestProbe::RenderGraphResourceSynchronization();
 #endif
     ResourceSubmissionTestProbe::RenderingPreparationRunsWithoutProgramBindings();

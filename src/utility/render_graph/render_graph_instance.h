@@ -55,7 +55,6 @@ public:
 		const RenderPassDesc* m_pRenderPass = nullptr;
 		PassIndex m_currentPass = INVALID_INDEX;
 		uint32_t m_currentSubpass = INVALID_INDEX;
-		std::unordered_map<PassIndex, size_t> m_passToSubpass;
 
 	private:
 		ExecutionContext() = default;
@@ -143,20 +142,41 @@ private:
 
 	struct ManagedRenderPass
 	{
-		std::vector<RenderGraph::SubmitBatch::ManagedAttachmentPlan> attachmentPlans;
 		std::unique_ptr<RenderPassDesc> renderPass;
 		std::unique_ptr<FramebufferDesc> framebuffer;
 		VkRect2D renderArea{};
-		std::vector<VkClearValue> defaultClearValues;
+	};
+
+	struct ClearAttachment
+	{
+		PassIndex pass;
+		uint32_t attachment;
+		uint32_t colorLocation = INVALID_INDEX;
+	};
+
+	struct CompiledBarrier
+	{
+		std::unique_ptr<Command> command;
+		uint32_t dynamicIndex = INVALID_INDEX;
+	};
+
+	struct BarrierCommandData;
+	struct DynamicBarrier
+	{
+		std::unique_ptr<BarrierCommandData> fixedData;
+		std::vector<RenderGraph::BarrierPlan> plans;
 	};
 
 	struct CompiledPassGroup
 	{
 		std::vector<PassIndex> passes;
-		uint32_t managedRenderPass = INVALID_INDEX;
-		std::vector<std::unique_ptr<Command>> prologueCommands;
-		std::vector<std::unique_ptr<Command>> epilogueCommands;
-		std::vector<std::unique_ptr<Command>> queueReleaseCommands;
+		std::optional<ManagedRenderPass> renderPass;
+		uint32_t dynamicRenderPass = INVALID_INDEX;
+		std::vector<ClearAttachment> clearAttachments;
+		CompiledBarrier queueAcquire;
+		CompiledBarrier prologue;
+		CompiledBarrier epilogue;
+		CompiledBarrier queueRelease;
 	};
 
 	struct CompiledQueueSyncEdge
@@ -182,6 +202,8 @@ private:
 	{
 		std::vector<CompiledSubmitBatch> submitBatches;
 		std::vector<CompiledQueueSyncEdge> queueSyncEdges;
+		std::vector<DynamicBarrier> dynamicBarriers;
+		std::vector<const RenderGraph::SubmitBatch::PassGroupPlan*> dynamicRenderPasses;
 	};
 
 	struct ExternalDependencyBinding
@@ -207,29 +229,27 @@ private:
 	std::vector<std::optional<ExternalBufferInfo>> m_externalBufferInfos;
 	std::vector<std::optional<ExternalImageInfo>> m_externalImageInfos;
 	std::vector<PassInfo> m_passInfos;
-	std::vector<ManagedRenderPass> m_managedRenderPasses;
-	std::vector<std::vector<uint32_t>> m_graphicsBatchToManagedRenderPass;
 	CompiledGraphPlan m_compiledPlan;
 
 private:
-	void _DestroyManagedRenderPasses();
-	void _DestroyInternalResources();
 	void _ApplyPasses(const ExecuteInfo& inExecuteInfo);
 	void _ApplyExternalResources(const ExecuteInfo& inExecuteInfo);
 	void _SetUpInternalResources();
 	void _BindExternalResources();
-	void _CreateManagedRenderPasses();
 	void _BuildCompiledGraphPlan();
+	void _CompileManagedRenderPass(const RenderGraph::SubmitBatch::PassGroupPlan& inGroup, CompiledPassGroup& inoutGroup);
+	auto _CreateManagedRenderPass(const RenderGraph::SubmitBatch::PassGroupPlan& inGroup) const -> ManagedRenderPass;
 	auto _BuildExternalDependencyBindings() const->std::vector<ExternalDependencyBinding>;
-	auto _GetManagedRenderPass(uint32_t inSubmitIndex, uint32_t inGraphicsBatchIndex)->ManagedRenderPass*;
 	auto _GetBuffer(const std::string& inName) const->Buffer*;
 	auto _GetImage(const std::string& inName) const->Image*;
 	void _AppendPassCommands(PassIndex inPassIndex, CommandBuffer& inCommandBuffer);
-	void _AppendRenderPassCommands(const std::vector<PassIndex>& inPasses, const ManagedRenderPass& inRenderPass, CommandBuffer& inCommandBuffer);
-	void _RecordSubpassCommandBuffer(PassIndex inPassIndex, std::function<void(CommandBuffer&)> inProcess, ExecutionContext& inContext);
-	auto _CreateBarrierCommand(
+	void _AppendRenderPassCommands(const CompiledPassGroup& inGroup, const ManagedRenderPass& inRenderPass, CommandBuffer& inCommandBuffer);
+	auto _CompileBarrier(
 		const std::vector<RenderGraph::BarrierPlan>& inBarrierPlans,
-		BarrierCommandMode inMode = BarrierCommandMode::NORMAL)->std::unique_ptr<Command>;
+		BarrierCommandMode inMode = BarrierCommandMode::NORMAL) -> CompiledBarrier;
+	void _CollectBarrierData(const std::vector<RenderGraph::BarrierPlan>& inBarrierPlans,
+		BarrierCommandMode inMode, BarrierCommandData& inoutData) const;
+	static auto _CreateBarrierCommand(BarrierCommandData inData) -> std::unique_ptr<Command>;
 
 public:
 	RenderGraphInstance(const RenderGraph& inRenderGraph);

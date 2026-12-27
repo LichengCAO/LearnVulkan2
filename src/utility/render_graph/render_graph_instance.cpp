@@ -61,6 +61,12 @@ namespace
     }
 }
 
+struct RenderGraphInstance::BarrierCommandData
+{
+	PipelineBarrierCommand::Parameters parameters;
+	std::vector<VulkanDetail::ResourceReference> resourceReferences;
+};
+
 auto RenderGraphInstance::ExecutionContext::ResolveBuffer(const std::string& inName) -> Buffer*
 {
 	CHECK_TRUE(m_pInstance != nullptr, "Render graph execution context is not initialized!");
@@ -93,13 +99,6 @@ void RenderGraphInstance::ExecutionContext::RecordCommands(
 	CHECK_TRUE(m_pInstance != nullptr, "Render graph execution context is not initialized!");
 	CHECK_TRUE(inProcess != nullptr, "Render graph pass command recording process is empty!");
 	CHECK_TRUE(m_currentPass < m_pInstance->m_buildResult.GetPassCount(), "No current render graph pass!");
-	const RenderGraph::PassType passType = m_pInstance->m_buildResult.GetPass(m_currentPass).type;
-	if (passType == RenderGraph::PassType::RENDER_PASS || passType == RenderGraph::PassType::SUBPASS)
-	{
-		m_pInstance->_RecordSubpassCommandBuffer(m_currentPass, std::move(inProcess), *this);
-		return;
-	}
-
 	CHECK_TRUE(m_pCommandBuffer != nullptr, "Command recording needs a command buffer!");
 	inProcess(*m_pCommandBuffer);
 }
@@ -182,55 +181,14 @@ RenderGraphInstance::RenderGraphInstance(const RenderGraph& inRenderGraph)
 {
 	CHECK_TRUE(m_buildResult.IsValid(), "Render graph must be built before creating an instance!");
 
-	m_buffers.resize(m_buildResult.GetBufferCount(), nullptr);
-	m_images.resize(m_buildResult.GetImageCount(), nullptr);
 	m_externalBufferInfos.resize(m_buildResult.GetBufferCount());
 	m_externalImageInfos.resize(m_buildResult.GetImageCount());
 	m_passInfos.resize(m_buildResult.GetPassCount());
 	_SetUpInternalResources();
+	_BuildCompiledGraphPlan();
 }
 
-RenderGraphInstance::~RenderGraphInstance()
-{
-	_DestroyManagedRenderPasses();
-	_DestroyInternalResources();
-}
-
-void RenderGraphInstance::_DestroyManagedRenderPasses()
-{
-	for (ManagedRenderPass& renderPass : m_managedRenderPasses)
-	{
-		if (renderPass.framebuffer != nullptr)
-		{
-			renderPass.framebuffer->Reset();
-			renderPass.framebuffer.reset();
-		}
-		if (renderPass.renderPass != nullptr)
-		{
-			renderPass.renderPass.reset();
-		}
-	}
-
-	m_managedRenderPasses.clear();
-	m_graphicsBatchToManagedRenderPass.clear();
-}
-
-void RenderGraphInstance::_DestroyInternalResources()
-{
-	std::fill(m_buffers.begin(), m_buffers.end(), nullptr);
-	std::fill(m_images.begin(), m_images.end(), nullptr);
-
-	for (auto& image : m_internalImages)
-	{
-		if (image != nullptr)
-		{
-			image = nullptr;
-		}
-	}
-	m_internalImages.clear();
-
-	m_internalBuffers.clear();
-}
+RenderGraphInstance::~RenderGraphInstance() = default;
 
 void RenderGraphInstance::_ApplyExternalResources(const ExecuteInfo& inExecuteInfo)
 {
@@ -342,11 +300,8 @@ auto RenderGraphInstance::_GetImage(const std::string& inName) const -> Image*
 
 void RenderGraphInstance::_SetUpInternalResources()
 {
-	_DestroyManagedRenderPasses();
-	_DestroyInternalResources();
-
-	m_buffers.assign(m_buildResult.GetBufferCount(), nullptr);
-	m_images.assign(m_buildResult.GetImageCount(), nullptr);
+	m_buffers.resize(m_buildResult.GetBufferCount(), nullptr);
+	m_images.resize(m_buildResult.GetImageCount(), nullptr);
 
 	for (BufferIndex index = 0; index < m_buildResult.GetBufferCount(); ++index)
 	{
@@ -484,305 +439,293 @@ void RenderGraphInstance::_BindExternalResources()
 	}
 }
 
-void RenderGraphInstance::_CreateManagedRenderPasses()
+void RenderGraphInstance::_CompileManagedRenderPass(
+	const RenderGraph::SubmitBatch::PassGroupPlan& inGroup,
+	CompiledPassGroup& inoutGroup)
 {
-	m_graphicsBatchToManagedRenderPass.clear();
-	m_graphicsBatchToManagedRenderPass.resize(m_buildResult.GetSubmitBatchCount());
-
-	for (uint32_t submitIndex = 0; submitIndex < m_buildResult.GetSubmitBatchCount(); ++submitIndex)
-	{
-		const RenderGraph::SubmitBatch& submitBatch = m_buildResult.GetSubmitBatch(submitIndex);
-		m_graphicsBatchToManagedRenderPass[submitIndex].assign(submitBatch.graphicsGroups.size(), INVALID_INDEX);
-
-		for (uint32_t batchIndex = 0; batchIndex < submitBatch.graphicsGroups.size(); ++batchIndex)
+	CHECK_TRUE(inGroup.renderPassPlan.has_value(), "Managed render pass group has no compiled plan!");
+	const auto& plan = inGroup.renderPassPlan.value();
+	const bool hasExternalAttachment = std::any_of(plan.attachments.begin(), plan.attachments.end(),
+		[&](const RenderGraph::SubmitBatch::ManagedAttachmentPlan& inAttachment)
 		{
-			const RenderGraph::SubmitBatch::PassGroupPlan& group = submitBatch.graphicsGroups[batchIndex];
-			const std::vector<PassIndex>& passBatch = group.passes;
-			CHECK_TRUE(!passBatch.empty(), "Render graph graphics pass batch cannot be empty!");
-			if (!group.managedRenderPass)
+			return m_buildResult.GetImageInfo(inAttachment.image).m_external;
+		});
+	if (hasExternalAttachment)
+	{
+		inoutGroup.dynamicRenderPass = static_cast<uint32_t>(m_compiledPlan.dynamicRenderPasses.size());
+		m_compiledPlan.dynamicRenderPasses.push_back(&inGroup);
+	}
+	else
+	{
+		inoutGroup.renderPass = _CreateManagedRenderPass(inGroup);
+	}
+
+	for (const auto& subpass : plan.subpasses)
+	{
+		for (const auto& usage : m_buildResult.GetPass(subpass.pass).imageUsages)
+		{
+			if (usage.type == RenderGraph::ResourceUsageType::COLOR_ATTACHMENT && usage.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
 			{
-				continue;
+				inoutGroup.clearAttachments.push_back({
+					subpass.pass, subpass.colorAttachments.at(usage.attachmentSlot), usage.attachmentSlot });
 			}
-			CHECK_TRUE(group.renderPassPlan.has_value(), "Managed render pass group has no compiled plan!");
-			const RenderGraph::SubmitBatch::ManagedRenderPassPlan& managedPlan = group.renderPassPlan.value();
-			CHECK_TRUE(managedPlan.subpasses.size() == passBatch.size(), "Managed render pass subpass count is inconsistent!");
-			for (const RenderGraph::SubmitBatch::ManagedAttachmentPlan& attachment : managedPlan.attachments)
+			else if (usage.type == RenderGraph::ResourceUsageType::DEPTH_STENCIL_ATTACHMENT &&
+				(usage.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || usage.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR))
 			{
-				CHECK_TRUE(attachment.image < m_images.size() && m_images[attachment.image] != nullptr, "Managed attachment image is unavailable!");
-				const Image::Information& imageInfo = m_images[attachment.image]->GetImageInformation();
-				CHECK_TRUE(imageInfo.imageType == VK_IMAGE_TYPE_2D, "Managed framebuffer attachments must be 2D images!");
-				CHECK_TRUE(attachment.subresourceRange.levelCount == 1, "Managed framebuffer attachments must select exactly one mip level!");
-				const VkFormat format = imageInfo.format;
-				if (attachment.role == RenderGraph::ResourceUsageType::DEPTH_STENCIL_ATTACHMENT)
-				{
-					CHECK_TRUE(_IsDepthStencilFormat(format), "Depth stencil attachment must use a depth stencil format!");
-				}
-				else
-				{
-					CHECK_TRUE(!_IsDepthStencilFormat(format), "Color and resolve attachments cannot use a depth stencil format!");
-				}
+				inoutGroup.clearAttachments.push_back({ subpass.pass, subpass.depthStencilAttachment.value() });
 			}
-			for (const RenderGraph::SubmitBatch::ManagedSubpassPlan& subpass : managedPlan.subpasses)
-			{
-				std::optional<VkSampleCountFlagBits> rasterSamples;
-				for (uint32_t location = 0; location < subpass.colorAttachments.size(); ++location)
-				{
-					const uint32_t colorIndex = subpass.colorAttachments[location];
-					if (colorIndex == INVALID_INDEX)
-					{
-						continue;
-					}
-					CHECK_TRUE(colorIndex < managedPlan.attachments.size(), "Invalid color attachment plan index!");
-					const auto colorSamples = m_images[managedPlan.attachments[colorIndex].image]->GetImageInformation().samples;
-					CHECK_TRUE(!rasterSamples.has_value() || rasterSamples.value() == colorSamples, "Subpass color attachments must use the same sample count!");
-					rasterSamples = colorSamples;
-					if (location < subpass.resolveAttachments.size() && subpass.resolveAttachments[location] != INVALID_INDEX)
-					{
-						const uint32_t resolveIndex = subpass.resolveAttachments[location];
-						CHECK_TRUE(resolveIndex < managedPlan.attachments.size(), "Invalid resolve attachment plan index!");
-						const Image::Information& colorInfo = m_images[managedPlan.attachments[colorIndex].image]->GetImageInformation();
-						const Image::Information& resolveInfo = m_images[managedPlan.attachments[resolveIndex].image]->GetImageInformation();
-						const auto resolveSamples = resolveInfo.samples;
-						CHECK_TRUE(colorSamples != VK_SAMPLE_COUNT_1_BIT, "Resolve source color attachment must be multisampled!");
-						CHECK_TRUE(resolveSamples == VK_SAMPLE_COUNT_1_BIT, "Resolve attachment must be single-sampled!");
-						CHECK_TRUE(colorInfo.format == resolveInfo.format, "Resolve source and destination attachments must have the same format!");
-					}
-				}
-				if (subpass.depthStencilAttachment.has_value())
-				{
-					const uint32_t depthIndex = subpass.depthStencilAttachment.value();
-					CHECK_TRUE(depthIndex < managedPlan.attachments.size(), "Invalid depth stencil attachment plan index!");
-					const auto depthSamples = m_images[managedPlan.attachments[depthIndex].image]->GetImageInformation().samples;
-					CHECK_TRUE(!rasterSamples.has_value() || rasterSamples.value() == depthSamples, "Depth stencil and color attachments must use the same sample count!");
-				}
-			}
-
-			std::unordered_map<PassIndex, uint32_t> passToSubpass;
-			passToSubpass.reserve(passBatch.size());
-			for (uint32_t subpassIndex = 0; subpassIndex < passBatch.size(); ++subpassIndex)
-			{
-				passToSubpass.emplace(passBatch[subpassIndex], subpassIndex);
-			}
-
-			std::vector<VkPipelineStageFlags2> subpassAvailableStages(passBatch.size(), 0);
-			std::vector<VkAccessFlags2> subpassAvailableAccesses(passBatch.size(), 0);
-			std::vector<std::vector<RenderGraph::BarrierPlan>> dependenciesBySubpass(passBatch.size());
-
-			for (const RenderGraph::BarrierPlan& dependency : managedPlan.dependencies)
-			{
-				const auto beforeIter = passToSubpass.find(dependency.before);
-				const auto afterIter = passToSubpass.find(dependency.after);
-				CHECK_TRUE(
-					beforeIter != passToSubpass.end() && afterIter != passToSubpass.end(),
-					"Render graph subpass dependency references a pass outside the managed render pass group!");
-
-				if (dependency.resourceType == RenderGraph::ResourceType::IMAGE)
-				{
-					const RenderGraph::AccessState state =
-						m_buildResult.GetImageAccessState(dependency.before, dependency.image, dependency.subresourceRange);
-					subpassAvailableStages[beforeIter->second] |= state.stage;
-					subpassAvailableAccesses[beforeIter->second] |= state.access;
-				}
-				else
-				{
-					const RenderGraph::AccessState state = m_buildResult.GetBufferAccessState(dependency.before, dependency.buffer);
-					subpassAvailableStages[beforeIter->second] |= state.stage;
-					subpassAvailableAccesses[beforeIter->second] |= state.access;
-				}
-				dependenciesBySubpass[afterIter->second].push_back(dependency);
-			}
-
-			auto renderPassDesc = std::make_unique<RenderPassDesc>();
-			auto& renderPassInfo = *renderPassDesc;
-			std::vector<std::string> attachmentNames;
-			attachmentNames.reserve(managedPlan.attachments.size());
-			for (uint32_t attachmentIndex = 0; attachmentIndex < managedPlan.attachments.size(); ++attachmentIndex)
-			{
-				const RenderGraph::SubmitBatch::ManagedAttachmentPlan& attachmentPlan = managedPlan.attachments[attachmentIndex];
-				Image* image = m_images[attachmentPlan.image];
-				CHECK_TRUE(image != nullptr, "Render graph attachment image is not available!");
-				const Image::Information& imageInfo = image->GetImageInformation();
-
-				AttachmentDescription description;
-				description.CustomizeFormat(imageInfo.format, attachmentPlan.clearValue);
-				description.CustomizeSampleCount(imageInfo.samples);
-				description.CustomizeLoadOperation(attachmentPlan.loadOp);
-				description.CustomizeStoreOperation(attachmentPlan.storeOp);
-				description.CustomizeStencilStoreLoadOperation(
-					attachmentPlan.stencilLoadOp,
-					attachmentPlan.stencilStoreOp);
-				description.CustomizeInitialLayout(attachmentPlan.initialLayout);
-				description.CustomizeFinalLayout(attachmentPlan.finalLayout);
-
-				attachmentNames.push_back("attachment_" + std::to_string(attachmentIndex));
-				renderPassInfo.AddAttachment(attachmentNames.back(), description);
-			}
-
-			for (size_t subpassIndex = 0; subpassIndex < passBatch.size(); ++subpassIndex)
-			{
-				CHECK_TRUE(subpassIndex < managedPlan.subpasses.size(), "Managed subpass plan is missing!");
-				const RenderGraph::SubmitBatch::ManagedSubpassPlan& subpassPlan = managedPlan.subpasses[subpassIndex];
-				CHECK_TRUE(subpassPlan.pass == passBatch[subpassIndex], "Managed subpass plan pass order is inconsistent!");
-				SubpassDescription description;
-				for (uint32_t colorLocation = 0; colorLocation < subpassPlan.colorAttachments.size(); ++colorLocation)
-				{
-					const uint32_t attachmentIndex = subpassPlan.colorAttachments[colorLocation];
-					if (attachmentIndex == INVALID_INDEX)
-					{
-						continue;
-					}
-					CHECK_TRUE(attachmentIndex < managedPlan.attachments.size(), "Invalid color attachment index in managed subpass plan!");
-					const auto& attachmentPlan = managedPlan.attachments[attachmentIndex];
-					CHECK_TRUE(attachmentPlan.role == RenderGraph::ResourceUsageType::COLOR_ATTACHMENT, "Managed subpass color attachment has the wrong role!");
-					if (colorLocation < subpassPlan.resolveAttachments.size() &&
-						subpassPlan.resolveAttachments[colorLocation] != INVALID_INDEX)
-					{
-						const uint32_t resolveAttachmentIndex = subpassPlan.resolveAttachments[colorLocation];
-						CHECK_TRUE(resolveAttachmentIndex < managedPlan.attachments.size(), "Invalid resolve attachment index in managed subpass plan!");
-						const auto& resolvePlan = managedPlan.attachments[resolveAttachmentIndex];
-						CHECK_TRUE(resolvePlan.role == RenderGraph::ResourceUsageType::RESOLVE_ATTACHMENT, "Managed subpass resolve attachment has the wrong role!");
-						description.AddResolvedAttachment(
-							colorLocation,
-							attachmentNames[attachmentIndex],
-							attachmentNames[resolveAttachmentIndex],
-							attachmentPlan.finalLayout,
-							resolvePlan.finalLayout);
-					}
-					else
-					{
-						description.AddColorAttachment(colorLocation, attachmentNames[attachmentIndex], attachmentPlan.finalLayout);
-					}
-				}
-				if (subpassPlan.depthStencilAttachment.has_value())
-				{
-					const uint32_t attachmentIndex = subpassPlan.depthStencilAttachment.value();
-					CHECK_TRUE(attachmentIndex < managedPlan.attachments.size(), "Invalid depth stencil attachment index in managed subpass plan!");
-					const auto& attachmentPlan = managedPlan.attachments[attachmentIndex];
-					CHECK_TRUE(attachmentPlan.role == RenderGraph::ResourceUsageType::DEPTH_STENCIL_ATTACHMENT, "Managed subpass depth stencil attachment has the wrong role!");
-					description.AddDepthStencilAttachment(attachmentNames[attachmentIndex], attachmentPlan.finalLayout);
-				}
-				for (uint32_t preserveAttachment : subpassPlan.preserveAttachments)
-				{
-					CHECK_TRUE(preserveAttachment < attachmentNames.size(), "Invalid preserve attachment index!");
-					description.AddPreserveAttachment(attachmentNames[preserveAttachment]);
-				}
-				description.AllowLocalPipelineBarrier();
-
-				for (const RenderGraph::BarrierPlan& dependency : dependenciesBySubpass[subpassIndex])
-				{
-					VkPipelineStageFlags2 dstStage = 0;
-					VkAccessFlags2 dstAccess = 0;
-					if (dependency.resourceType == RenderGraph::ResourceType::IMAGE)
-					{
-						const RenderGraph::AccessState state =
-							m_buildResult.GetImageAccessState(dependency.after, dependency.image, dependency.subresourceRange);
-						dstStage = state.stage;
-						dstAccess = state.access;
-					}
-					else
-					{
-						const RenderGraph::AccessState state = m_buildResult.GetBufferAccessState(dependency.after, dependency.buffer);
-						dstStage = state.stage;
-						dstAccess = state.access;
-					}
-					description.AddDependencyOnSubpass(
-						"subpass_" + std::to_string(passToSubpass.at(dependency.before)),
-						RenderGraph::_ToStageFlags(dstStage),
-						RenderGraph::_ToAccessFlags(dstAccess));
-				}
-
-				const VkPipelineStageFlags2 availableStage = subpassAvailableStages[subpassIndex] != 0
-					? subpassAvailableStages[subpassIndex]
-					: VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-						VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-						VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-				const VkAccessFlags2 availableAccess = subpassAvailableAccesses[subpassIndex] != 0
-					? subpassAvailableAccesses[subpassIndex]
-					: VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-						VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-				description.CustomizeAvailableState(
-					RenderGraph::_ToStageFlags(availableStage),
-					RenderGraph::_ToAccessFlags(availableAccess));
-				renderPassInfo.AddSubpass("subpass_" + std::to_string(subpassIndex), description);
-			}
-
-			ManagedRenderPass managedRenderPass;
-			managedRenderPass.attachmentPlans = managedPlan.attachments;
-			renderPassInfo.Finalize();
-			managedRenderPass.renderPass = std::move(renderPassDesc);
-
-			CHECK_TRUE(!managedPlan.attachments.empty(), "Managed render pass has no attachments!");
-			const RenderGraph::SubmitBatch::ManagedAttachmentPlan& firstAttachmentPlan = managedPlan.attachments.front();
-			Image* firstAttachment = m_images[firstAttachmentPlan.image];
-			const VkExtent3D extent = firstAttachment->GetImageSize();
-			const RenderGraph::ImageSubresourceRange firstRange = firstAttachmentPlan.subresourceRange;
-			managedRenderPass.renderArea.offset = { 0, 0 };
-			managedRenderPass.renderArea.extent = {
-				_MipExtent(extent.width, firstRange.baseMipLevel),
-				_MipExtent(extent.height, firstRange.baseMipLevel)
-			};
-
-			for (const RenderGraph::SubmitBatch::ManagedAttachmentPlan& attachment : managedPlan.attachments)
-			{
-				const VkExtent3D attachmentExtent = m_images[attachment.image]->GetImageSize();
-				CHECK_TRUE(
-					_MipExtent(attachmentExtent.width, attachment.subresourceRange.baseMipLevel) == managedRenderPass.renderArea.extent.width &&
-					_MipExtent(attachmentExtent.height, attachment.subresourceRange.baseMipLevel) == managedRenderPass.renderArea.extent.height,
-					"Render graph framebuffer attachments must have identical 2D size!");
-			}
-
-			FramebufferDesc framebufferInfo;
-			for (uint32_t attachmentIndex = 0; attachmentIndex < managedPlan.attachments.size(); ++attachmentIndex)
-			{
-				const RenderGraph::SubmitBatch::ManagedAttachmentPlan& attachment = managedPlan.attachments[attachmentIndex];
-				framebufferInfo.SetImageView(
-					attachmentNames[attachmentIndex],
-					m_images[attachment.image]->View(_MakeImageViewInfo(attachment.subresourceRange)));
-			}
-			managedRenderPass.framebuffer = std::make_unique<FramebufferDesc>(std::move(framebufferInfo));
-			managedRenderPass.defaultClearValues = managedRenderPass.renderPass->GetClearValues();
-
-			const uint32_t managedIndex = static_cast<uint32_t>(m_managedRenderPasses.size());
-			m_graphicsBatchToManagedRenderPass[submitIndex][batchIndex] = managedIndex;
-			m_managedRenderPasses.push_back(std::move(managedRenderPass));
 		}
 	}
 }
 
-auto RenderGraphInstance::_GetManagedRenderPass(
-	uint32_t inSubmitIndex,
-	uint32_t inGraphicsBatchIndex) -> ManagedRenderPass*
+auto RenderGraphInstance::_CreateManagedRenderPass(
+	const RenderGraph::SubmitBatch::PassGroupPlan& inGroup) const -> ManagedRenderPass
 {
-	CHECK_TRUE(inSubmitIndex < m_graphicsBatchToManagedRenderPass.size(), "Invalid render graph submit index!");
-	CHECK_TRUE(
-		inGraphicsBatchIndex < m_graphicsBatchToManagedRenderPass[inSubmitIndex].size(),
-		"Invalid render graph graphics batch index!");
-
-	const uint32_t managedIndex = m_graphicsBatchToManagedRenderPass[inSubmitIndex][inGraphicsBatchIndex];
-	if (managedIndex == INVALID_INDEX)
+	const auto& passBatch = inGroup.passes;
+	const auto& managedPlan = inGroup.renderPassPlan.value();
+	CHECK_TRUE(managedPlan.subpasses.size() == passBatch.size(), "Managed render pass subpass count is inconsistent!");
+	for (const RenderGraph::SubmitBatch::ManagedAttachmentPlan& attachment : managedPlan.attachments)
 	{
-		return nullptr;
+		CHECK_TRUE(attachment.image < m_images.size() && m_images[attachment.image] != nullptr, "Managed attachment image is unavailable!");
+		const Image::Information& imageInfo = m_images[attachment.image]->GetImageInformation();
+		CHECK_TRUE(imageInfo.imageType == VK_IMAGE_TYPE_2D, "Managed framebuffer attachments must be 2D images!");
+		CHECK_TRUE(attachment.subresourceRange.levelCount == 1, "Managed framebuffer attachments must select exactly one mip level!");
+		const VkFormat format = imageInfo.format;
+		if (attachment.role == RenderGraph::ResourceUsageType::DEPTH_STENCIL_ATTACHMENT)
+		{
+			CHECK_TRUE(_IsDepthStencilFormat(format), "Depth stencil attachment must use a depth stencil format!");
+		}
+		else
+		{
+			CHECK_TRUE(!_IsDepthStencilFormat(format), "Color and resolve attachments cannot use a depth stencil format!");
+		}
+	}
+	for (const RenderGraph::SubmitBatch::ManagedSubpassPlan& subpass : managedPlan.subpasses)
+	{
+		std::optional<VkSampleCountFlagBits> rasterSamples;
+		for (uint32_t location = 0; location < subpass.colorAttachments.size(); ++location)
+		{
+			const uint32_t colorIndex = subpass.colorAttachments[location];
+			if (colorIndex == INVALID_INDEX)
+			{
+				continue;
+			}
+			CHECK_TRUE(colorIndex < managedPlan.attachments.size(), "Invalid color attachment plan index!");
+			const auto colorSamples = m_images[managedPlan.attachments[colorIndex].image]->GetImageInformation().samples;
+			CHECK_TRUE(!rasterSamples.has_value() || rasterSamples.value() == colorSamples, "Subpass color attachments must use the same sample count!");
+			rasterSamples = colorSamples;
+			if (location < subpass.resolveAttachments.size() && subpass.resolveAttachments[location] != INVALID_INDEX)
+			{
+				const uint32_t resolveIndex = subpass.resolveAttachments[location];
+				CHECK_TRUE(resolveIndex < managedPlan.attachments.size(), "Invalid resolve attachment plan index!");
+				const Image::Information& colorInfo = m_images[managedPlan.attachments[colorIndex].image]->GetImageInformation();
+				const Image::Information& resolveInfo = m_images[managedPlan.attachments[resolveIndex].image]->GetImageInformation();
+				const auto resolveSamples = resolveInfo.samples;
+				CHECK_TRUE(colorSamples != VK_SAMPLE_COUNT_1_BIT, "Resolve source color attachment must be multisampled!");
+				CHECK_TRUE(resolveSamples == VK_SAMPLE_COUNT_1_BIT, "Resolve attachment must be single-sampled!");
+				CHECK_TRUE(colorInfo.format == resolveInfo.format, "Resolve source and destination attachments must have the same format!");
+			}
+		}
+		if (subpass.depthStencilAttachment.has_value())
+		{
+			const uint32_t depthIndex = subpass.depthStencilAttachment.value();
+			CHECK_TRUE(depthIndex < managedPlan.attachments.size(), "Invalid depth stencil attachment plan index!");
+			const auto depthSamples = m_images[managedPlan.attachments[depthIndex].image]->GetImageInformation().samples;
+			CHECK_TRUE(!rasterSamples.has_value() || rasterSamples.value() == depthSamples, "Depth stencil and color attachments must use the same sample count!");
+		}
 	}
 
-	CHECK_TRUE(managedIndex < m_managedRenderPasses.size(), "Invalid managed render pass index!");
-	return &m_managedRenderPasses[managedIndex];
+	std::unordered_map<PassIndex, uint32_t> passToSubpass;
+	passToSubpass.reserve(passBatch.size());
+	for (uint32_t subpassIndex = 0; subpassIndex < passBatch.size(); ++subpassIndex)
+	{
+		passToSubpass.emplace(passBatch[subpassIndex], subpassIndex);
+	}
+
+	std::vector<VkPipelineStageFlags2> subpassAvailableStages(passBatch.size(), 0);
+	std::vector<VkAccessFlags2> subpassAvailableAccesses(passBatch.size(), 0);
+	std::vector<std::vector<RenderGraph::BarrierPlan>> dependenciesBySubpass(passBatch.size());
+
+	for (const RenderGraph::BarrierPlan& dependency : managedPlan.dependencies)
+	{
+		const auto beforeIter = passToSubpass.find(dependency.before);
+		const auto afterIter = passToSubpass.find(dependency.after);
+		CHECK_TRUE(
+			beforeIter != passToSubpass.end() && afterIter != passToSubpass.end(),
+			"Render graph subpass dependency references a pass outside the managed render pass group!");
+
+		if (dependency.resourceType == RenderGraph::ResourceType::IMAGE)
+		{
+			const RenderGraph::AccessState state =
+				m_buildResult.GetImageAccessState(dependency.before, dependency.image, dependency.subresourceRange);
+			subpassAvailableStages[beforeIter->second] |= state.stage;
+			subpassAvailableAccesses[beforeIter->second] |= state.access;
+		}
+		else
+		{
+			const RenderGraph::AccessState state = m_buildResult.GetBufferAccessState(dependency.before, dependency.buffer);
+			subpassAvailableStages[beforeIter->second] |= state.stage;
+			subpassAvailableAccesses[beforeIter->second] |= state.access;
+		}
+		dependenciesBySubpass[afterIter->second].push_back(dependency);
+	}
+
+	auto renderPassDesc = std::make_unique<RenderPassDesc>();
+	auto& renderPassInfo = *renderPassDesc;
+	std::vector<std::string> attachmentNames;
+	attachmentNames.reserve(managedPlan.attachments.size());
+	for (uint32_t attachmentIndex = 0; attachmentIndex < managedPlan.attachments.size(); ++attachmentIndex)
+	{
+		const RenderGraph::SubmitBatch::ManagedAttachmentPlan& attachmentPlan = managedPlan.attachments[attachmentIndex];
+		Image* image = m_images[attachmentPlan.image];
+		CHECK_TRUE(image != nullptr, "Render graph attachment image is not available!");
+		const Image::Information& imageInfo = image->GetImageInformation();
+
+		AttachmentDescription description;
+		description.CustomizeFormat(imageInfo.format, attachmentPlan.clearValue);
+		description.CustomizeSampleCount(imageInfo.samples);
+		description.CustomizeLoadOperation(attachmentPlan.loadOp);
+		description.CustomizeStoreOperation(attachmentPlan.storeOp);
+		description.CustomizeStencilStoreLoadOperation(
+			attachmentPlan.stencilLoadOp,
+			attachmentPlan.stencilStoreOp);
+		description.CustomizeInitialLayout(attachmentPlan.initialLayout);
+		description.CustomizeFinalLayout(attachmentPlan.finalLayout);
+
+		attachmentNames.push_back("attachment_" + std::to_string(attachmentIndex));
+		renderPassInfo.AddAttachment(attachmentNames.back(), description);
+	}
+
+	for (size_t subpassIndex = 0; subpassIndex < passBatch.size(); ++subpassIndex)
+	{
+		CHECK_TRUE(subpassIndex < managedPlan.subpasses.size(), "Managed subpass plan is missing!");
+		const RenderGraph::SubmitBatch::ManagedSubpassPlan& subpassPlan = managedPlan.subpasses[subpassIndex];
+		CHECK_TRUE(subpassPlan.pass == passBatch[subpassIndex], "Managed subpass plan pass order is inconsistent!");
+		SubpassDescription description;
+		for (uint32_t colorLocation = 0; colorLocation < subpassPlan.colorAttachments.size(); ++colorLocation)
+		{
+			const uint32_t attachmentIndex = subpassPlan.colorAttachments[colorLocation];
+			if (attachmentIndex == INVALID_INDEX)
+			{
+				continue;
+			}
+			CHECK_TRUE(attachmentIndex < managedPlan.attachments.size(), "Invalid color attachment index in managed subpass plan!");
+			const auto& attachmentPlan = managedPlan.attachments[attachmentIndex];
+			CHECK_TRUE(attachmentPlan.role == RenderGraph::ResourceUsageType::COLOR_ATTACHMENT, "Managed subpass color attachment has the wrong role!");
+			if (colorLocation < subpassPlan.resolveAttachments.size() &&
+				subpassPlan.resolveAttachments[colorLocation] != INVALID_INDEX)
+			{
+				const uint32_t resolveAttachmentIndex = subpassPlan.resolveAttachments[colorLocation];
+				CHECK_TRUE(resolveAttachmentIndex < managedPlan.attachments.size(), "Invalid resolve attachment index in managed subpass plan!");
+				const auto& resolvePlan = managedPlan.attachments[resolveAttachmentIndex];
+				CHECK_TRUE(resolvePlan.role == RenderGraph::ResourceUsageType::RESOLVE_ATTACHMENT, "Managed subpass resolve attachment has the wrong role!");
+				description.AddResolvedAttachment(
+					colorLocation,
+					attachmentNames[attachmentIndex],
+					attachmentNames[resolveAttachmentIndex],
+					attachmentPlan.finalLayout,
+					resolvePlan.finalLayout);
+			}
+			else
+			{
+				description.AddColorAttachment(colorLocation, attachmentNames[attachmentIndex], attachmentPlan.finalLayout);
+			}
+		}
+		if (subpassPlan.depthStencilAttachment.has_value())
+		{
+			const uint32_t attachmentIndex = subpassPlan.depthStencilAttachment.value();
+			CHECK_TRUE(attachmentIndex < managedPlan.attachments.size(), "Invalid depth stencil attachment index in managed subpass plan!");
+			const auto& attachmentPlan = managedPlan.attachments[attachmentIndex];
+			CHECK_TRUE(attachmentPlan.role == RenderGraph::ResourceUsageType::DEPTH_STENCIL_ATTACHMENT, "Managed subpass depth stencil attachment has the wrong role!");
+			description.AddDepthStencilAttachment(attachmentNames[attachmentIndex], attachmentPlan.finalLayout);
+		}
+		for (uint32_t preserveAttachment : subpassPlan.preserveAttachments)
+		{
+			CHECK_TRUE(preserveAttachment < attachmentNames.size(), "Invalid preserve attachment index!");
+			description.AddPreserveAttachment(attachmentNames[preserveAttachment]);
+		}
+		description.AllowLocalPipelineBarrier();
+
+		for (const RenderGraph::BarrierPlan& dependency : dependenciesBySubpass[subpassIndex])
+		{
+			VkPipelineStageFlags2 dstStage = 0;
+			VkAccessFlags2 dstAccess = 0;
+			if (dependency.resourceType == RenderGraph::ResourceType::IMAGE)
+			{
+				const RenderGraph::AccessState state =
+					m_buildResult.GetImageAccessState(dependency.after, dependency.image, dependency.subresourceRange);
+				dstStage = state.stage;
+				dstAccess = state.access;
+			}
+			else
+			{
+				const RenderGraph::AccessState state = m_buildResult.GetBufferAccessState(dependency.after, dependency.buffer);
+				dstStage = state.stage;
+				dstAccess = state.access;
+			}
+			description.AddDependencyOnSubpass(
+				"subpass_" + std::to_string(passToSubpass.at(dependency.before)),
+				RenderGraph::_ToStageFlags(dstStage),
+				RenderGraph::_ToAccessFlags(dstAccess));
+		}
+
+		const VkPipelineStageFlags2 availableStage = subpassAvailableStages[subpassIndex] != 0
+			? subpassAvailableStages[subpassIndex]
+			: VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+				VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+				VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		const VkAccessFlags2 availableAccess = subpassAvailableAccesses[subpassIndex] != 0
+			? subpassAvailableAccesses[subpassIndex]
+			: VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+				VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		description.CustomizeAvailableState(
+			RenderGraph::_ToStageFlags(availableStage),
+			RenderGraph::_ToAccessFlags(availableAccess));
+		renderPassInfo.AddSubpass("subpass_" + std::to_string(subpassIndex), description);
+	}
+
+	ManagedRenderPass managedRenderPass;
+	renderPassInfo.Finalize();
+	managedRenderPass.renderPass = std::move(renderPassDesc);
+
+	CHECK_TRUE(!managedPlan.attachments.empty(), "Managed render pass has no attachments!");
+	const RenderGraph::SubmitBatch::ManagedAttachmentPlan& firstAttachmentPlan = managedPlan.attachments.front();
+	Image* firstAttachment = m_images[firstAttachmentPlan.image];
+	const VkExtent3D extent = firstAttachment->GetImageSize();
+	const RenderGraph::ImageSubresourceRange firstRange = firstAttachmentPlan.subresourceRange;
+	managedRenderPass.renderArea.offset = { 0, 0 };
+	managedRenderPass.renderArea.extent = {
+		_MipExtent(extent.width, firstRange.baseMipLevel),
+		_MipExtent(extent.height, firstRange.baseMipLevel)
+	};
+
+	for (const RenderGraph::SubmitBatch::ManagedAttachmentPlan& attachment : managedPlan.attachments)
+	{
+		const VkExtent3D attachmentExtent = m_images[attachment.image]->GetImageSize();
+		CHECK_TRUE(
+			_MipExtent(attachmentExtent.width, attachment.subresourceRange.baseMipLevel) == managedRenderPass.renderArea.extent.width &&
+			_MipExtent(attachmentExtent.height, attachment.subresourceRange.baseMipLevel) == managedRenderPass.renderArea.extent.height,
+			"Render graph framebuffer attachments must have identical 2D size!");
+	}
+
+	FramebufferDesc framebufferInfo;
+	for (uint32_t attachmentIndex = 0; attachmentIndex < managedPlan.attachments.size(); ++attachmentIndex)
+	{
+		const RenderGraph::SubmitBatch::ManagedAttachmentPlan& attachment = managedPlan.attachments[attachmentIndex];
+		framebufferInfo.SetImageView(
+			attachmentNames[attachmentIndex],
+			m_images[attachment.image]->View(_MakeImageViewInfo(attachment.subresourceRange)));
+	}
+	managedRenderPass.framebuffer = std::make_unique<FramebufferDesc>(std::move(framebufferInfo));
+
+	return managedRenderPass;
 }
 
 void RenderGraphInstance::_BuildCompiledGraphPlan()
 {
-	m_compiledPlan.submitBatches.clear();
-	m_compiledPlan.queueSyncEdges.clear();
 	m_compiledPlan.submitBatches.resize(m_buildResult.GetSubmitBatchCount());
 
 	std::unordered_map<uint64_t, uint32_t> queueSyncEdgeToIndex;
-
-	auto funcAppendIfValid = [](std::vector<std::unique_ptr<Command>>& inoutCommands, std::unique_ptr<Command> inCommand)
-	{
-		if (inCommand != nullptr)
-		{
-			inoutCommands.push_back(std::move(inCommand));
-		}
-	};
 
 	auto funcGetQueueSyncEdgeIndex = [&](const RenderGraph::QueueSyncPlan& inPlan)->uint32_t
 	{
@@ -834,12 +777,12 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 			inoutWaits.push_back(edgeIndex);
 		}
 	};
-	auto funcAppendGroupBarriers = [&](const RenderGraph::SubmitBatch::PassGroupPlan& inGroup, CompiledPassGroup& inoutGroup)
+	auto funcCompileGroupBarriers = [&](const RenderGraph::SubmitBatch::PassGroupPlan& inGroup, CompiledPassGroup& inoutGroup)
 	{
-		funcAppendIfValid(inoutGroup.prologueCommands, _CreateBarrierCommand(inGroup.prologueBarriers, BarrierCommandMode::QUEUE_ACQUIRE));
-		funcAppendIfValid(inoutGroup.prologueCommands, _CreateBarrierCommand(inGroup.prologueBarriers));
-		funcAppendIfValid(inoutGroup.epilogueCommands, _CreateBarrierCommand(inGroup.epilogueBarriers));
-		funcAppendIfValid(inoutGroup.queueReleaseCommands, _CreateBarrierCommand(inGroup.queueReleaseBarriers, BarrierCommandMode::QUEUE_RELEASE));
+		inoutGroup.queueAcquire = _CompileBarrier(inGroup.prologueBarriers, BarrierCommandMode::QUEUE_ACQUIRE);
+		inoutGroup.prologue = _CompileBarrier(inGroup.prologueBarriers);
+		inoutGroup.epilogue = _CompileBarrier(inGroup.epilogueBarriers);
+		inoutGroup.queueRelease = _CompileBarrier(inGroup.queueReleaseBarriers, BarrierCommandMode::QUEUE_RELEASE);
 	};
 
 	for (uint32_t submitIndex = 0; submitIndex < m_buildResult.GetSubmitBatchCount(); ++submitIndex)
@@ -853,14 +796,15 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 		for (uint32_t groupIndex = 0; groupIndex < submitBatch.graphicsGroups.size(); ++groupIndex)
 		{
 			const RenderGraph::SubmitBatch::PassGroupPlan& group = submitBatch.graphicsGroups[groupIndex];
+			CHECK_TRUE(!group.passes.empty(), "Render graph graphics batch cannot be empty!");
 			CompiledPassGroup& compiledGroup = compiledSubmit.graphicsGroups[groupIndex];
 			compiledGroup.passes = group.passes;
-			if (_GetManagedRenderPass(submitIndex, groupIndex) != nullptr)
+			if (group.managedRenderPass)
 			{
-				compiledGroup.managedRenderPass = m_graphicsBatchToManagedRenderPass[submitIndex][groupIndex];
+				_CompileManagedRenderPass(group, compiledGroup);
 			}
 
-			funcAppendGroupBarriers(group, compiledGroup);
+			funcCompileGroupBarriers(group, compiledGroup);
 			funcAppendQueueSignals(group, submitIndex, compiledSubmit.graphicsSignalSyncs);
 			funcAppendQueueWaits(group, submitIndex, compiledSubmit.graphicsWaitSyncs);
 		}
@@ -868,10 +812,11 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 		for (uint32_t groupIndex = 0; groupIndex < submitBatch.computeGroups.size(); ++groupIndex)
 		{
 			const RenderGraph::SubmitBatch::PassGroupPlan& group = submitBatch.computeGroups[groupIndex];
+			CHECK_TRUE(!group.passes.empty(), "Render graph compute group cannot be empty!");
 			CompiledPassGroup& compiledGroup = compiledSubmit.computeGroups[groupIndex];
 			compiledGroup.passes = group.passes;
 
-			funcAppendGroupBarriers(group, compiledGroup);
+			funcCompileGroupBarriers(group, compiledGroup);
 			funcAppendQueueSignals(group, submitIndex, compiledSubmit.computeSignalSyncs);
 			funcAppendQueueWaits(group, submitIndex, compiledSubmit.computeWaitSyncs);
 		}
@@ -904,92 +849,45 @@ void RenderGraphInstance::_AppendPassCommands(
 }
 
 void RenderGraphInstance::_AppendRenderPassCommands(
-	const std::vector<PassIndex>& inPasses,
+	const CompiledPassGroup& inGroup,
 	const ManagedRenderPass& inRenderPass,
 	CommandBuffer& inCommandBuffer)
 {
-	CHECK_TRUE(!inPasses.empty(), "Render graph render pass batch cannot be empty!");
-	CHECK_TRUE(
-		inRenderPass.renderPass != nullptr &&
-			inRenderPass.renderPass->IsFinalized(),
-		"Invalid render graph temporary render pass!");
-	CHECK_TRUE(
-			inRenderPass.framebuffer != nullptr,
-		"Invalid render graph temporary framebuffer!");
+	auto clearValues = inRenderPass.renderPass->GetClearValues();
+	for (const ClearAttachment& clear : inGroup.clearAttachments)
+	{
+		const PassInfo& passInfo = m_passInfos[clear.pass];
+		if (clear.colorLocation != INVALID_INDEX)
+		{
+			const auto overrideIter = passInfo.m_colorClearValueOverrides.find(clear.colorLocation);
+			if (overrideIter != passInfo.m_colorClearValueOverrides.end())
+			{
+				clearValues[clear.attachment].color = overrideIter->second;
+			}
+		}
+		else if (passInfo.m_depthStencilClearValueOverride.has_value())
+		{
+			clearValues[clear.attachment].depthStencil = passInfo.m_depthStencilClearValueOverride.value();
+		}
+	}
 
-	BeginRenderPassCommand::Parameters beginParameters;
-	beginParameters.renderArea = inRenderPass.renderArea;
-	beginParameters.clearValues = inRenderPass.defaultClearValues;
-	beginParameters.contents = VK_SUBPASS_CONTENTS_INLINE;
+	const auto& renderArea = inRenderPass.renderArea;
+	inCommandBuffer.BeginRenderPass(*inRenderPass.renderPass, *inRenderPass.framebuffer,
+		renderArea.offset.x, renderArea.offset.y, renderArea.extent.width, renderArea.extent.height,
+		clearValues, VK_SUBPASS_CONTENTS_INLINE);
 
 	ExecutionContext context;
 	context.m_pInstance = this;
 	context.m_pCommandBuffer = &inCommandBuffer;
 	context.m_pRenderPass = inRenderPass.renderPass.get();
-	for (size_t subpassIndex = 0; subpassIndex < inPasses.size(); ++subpassIndex)
+	for (uint32_t subpassIndex = 0; subpassIndex < inGroup.passes.size(); ++subpassIndex)
 	{
-		context.m_passToSubpass[inPasses[subpassIndex]] = subpassIndex;
-	}
-
-	auto funcFindAttachment = [&](const RenderGraph::ImageUsage& inUsage)->uint32_t
-	{
-		for (uint32_t attachmentIndex = 0; attachmentIndex < inRenderPass.attachmentPlans.size(); ++attachmentIndex)
-		{
-			const RenderGraph::SubmitBatch::ManagedAttachmentPlan& attachment = inRenderPass.attachmentPlans[attachmentIndex];
-			if (attachment.image == inUsage.imageIndex && attachment.subresourceRange == inUsage.subresourceRange &&
-				attachment.role == inUsage.type)
-			{
-				return attachmentIndex;
-			}
-		}
-		CHECK_TRUE(false, "Managed render pass attachment is missing from its instance plan!");
-		return INVALID_INDEX;
-	};
-
-	for (PassIndex passIndex : inPasses)
-	{
-		CHECK_TRUE(passIndex < m_passInfos.size(), "Invalid render graph pass index!");
-		const PassInfo& passInfo = m_passInfos[passIndex];
-		CHECK_TRUE(passInfo.m_process != nullptr, "Render graph pass process is not set up!");
-		const RenderGraph::PassRecord& pass = m_buildResult.GetPass(passIndex);
-		for (const RenderGraph::ImageUsage& usage : pass.imageUsages)
-		{
-			if (usage.type == RenderGraph::ResourceUsageType::COLOR_ATTACHMENT && usage.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
-			{
-				const auto overrideIter = passInfo.m_colorClearValueOverrides.find(usage.attachmentSlot);
-				if (overrideIter != passInfo.m_colorClearValueOverrides.end())
-				{
-					const uint32_t attachmentIndex = funcFindAttachment(usage);
-					CHECK_TRUE(attachmentIndex < beginParameters.clearValues.size(), "Invalid managed color attachment clear value index!");
-					beginParameters.clearValues[attachmentIndex].color = overrideIter->second;
-				}
-			}
-			else if (usage.type == RenderGraph::ResourceUsageType::DEPTH_STENCIL_ATTACHMENT &&
-				(usage.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || usage.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR))
-			{
-				if (passInfo.m_depthStencilClearValueOverride.has_value())
-				{
-					const uint32_t attachmentIndex = funcFindAttachment(usage);
-					CHECK_TRUE(attachmentIndex < beginParameters.clearValues.size(), "Invalid managed depth stencil attachment clear value index!");
-					beginParameters.clearValues[attachmentIndex].depthStencil = passInfo.m_depthStencilClearValueOverride.value();
-				}
-			}
-		}
-	}
-
-		inCommandBuffer.BeginRenderPass(*inRenderPass.renderPass, *inRenderPass.framebuffer,
-		beginParameters.renderArea.offset.x, beginParameters.renderArea.offset.y,
-		beginParameters.renderArea.extent.width, beginParameters.renderArea.extent.height,
-		beginParameters.clearValues, beginParameters.contents);
-
-	for (uint32_t subpassIndex = 0; subpassIndex < inPasses.size(); ++subpassIndex)
-	{
-		const PassIndex passIndex = inPasses[subpassIndex];
+		const PassIndex passIndex = inGroup.passes[subpassIndex];
 		const PassInfo& passInfo = m_passInfos[passIndex];
 		context.m_currentPass = passIndex;
 		context.m_currentSubpass = subpassIndex;
 		passInfo.m_process(context);
-		if (subpassIndex + 1 < inPasses.size())
+		if (subpassIndex + 1 < inGroup.passes.size())
 		{
 			inCommandBuffer.NextSubpass();
 		}
@@ -998,32 +896,47 @@ void RenderGraphInstance::_AppendRenderPassCommands(
 	inCommandBuffer.EndRenderPass();
 }
 
-void RenderGraphInstance::_RecordSubpassCommandBuffer(
-	PassIndex inPassIndex,
-	std::function<void(CommandBuffer&)> inProcess,
-	ExecutionContext& inContext)
-{
-	CHECK_TRUE(inProcess != nullptr, "Render graph subpass command recording process is empty!");
-	CHECK_TRUE(inContext.m_pCommandBuffer != nullptr, "Subpass command recording needs a command buffer!");
-
-	const auto iter = inContext.m_passToSubpass.find(inPassIndex);
-	CHECK_TRUE(iter != inContext.m_passToSubpass.end(), "Target pass is not in current render pass scope!");
-	CHECK_TRUE(iter->second == inContext.m_currentSubpass, "Target pass is not the current subpass!");
-
-	inProcess(*inContext.m_pCommandBuffer);
-}
-
-auto RenderGraphInstance::_CreateBarrierCommand(
+auto RenderGraphInstance::_CompileBarrier(
 	const std::vector<RenderGraph::BarrierPlan>& inBarrierPlans,
-	BarrierCommandMode inMode) -> std::unique_ptr<Command>
+	BarrierCommandMode inMode) -> CompiledBarrier
 {
-	if (inBarrierPlans.empty())
+	std::vector<RenderGraph::BarrierPlan> fixedPlans;
+	std::vector<RenderGraph::BarrierPlan> dynamicPlans;
+	for (const auto& plan : inBarrierPlans)
 	{
-		return nullptr;
+		// Interior barriers on external resources still need the per-execution handle.
+		const bool usesExternalResource = plan.resourceType == RenderGraph::ResourceType::IMAGE
+			? m_buildResult.GetImageInfo(plan.image).m_external
+			: m_buildResult.GetBufferInfo(plan.buffer).m_external;
+		if (!usesExternalResource)
+		{
+			fixedPlans.push_back(plan);
+		}
+		else if (inMode == BarrierCommandMode::NORMAL)
+		{
+			dynamicPlans.push_back(plan);
+		}
 	}
 
-	PipelineBarrierCommand::Parameters parameters;
-	std::vector<VulkanDetail::ResourceReference> resourceReferences;
+	BarrierCommandData data;
+	_CollectBarrierData(fixedPlans, inMode, data);
+	if (dynamicPlans.empty())
+	{
+		return { _CreateBarrierCommand(std::move(data)) };
+	}
+
+	const auto index = static_cast<uint32_t>(m_compiledPlan.dynamicBarriers.size());
+	m_compiledPlan.dynamicBarriers.push_back({
+		std::make_unique<BarrierCommandData>(std::move(data)), std::move(dynamicPlans) });
+	return { nullptr, index };
+}
+
+void RenderGraphInstance::_CollectBarrierData(
+	const std::vector<RenderGraph::BarrierPlan>& inBarrierPlans,
+	BarrierCommandMode inMode, BarrierCommandData& inoutData) const
+{
+	auto& parameters = inoutData.parameters;
+	auto& resourceReferences = inoutData.resourceReferences;
 	using ImageBarrierKey = std::tuple<RenderGraph::ImageIndex, uint32_t, uint32_t>;
 	std::map<ImageBarrierKey, size_t> imageBarrierIndices;
 
@@ -1157,7 +1070,11 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 			parameters.bufferBarriers.push_back(barrier);
 		}
 	}
+}
 
+auto RenderGraphInstance::_CreateBarrierCommand(BarrierCommandData inData) -> std::unique_ptr<Command>
+{
+	const auto& parameters = inData.parameters;
 	if (parameters.imageBarriers.empty() && parameters.bufferBarriers.empty() && parameters.memoryBarriers.empty())
 	{
 		return nullptr;
@@ -1165,7 +1082,7 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 
 	auto command = std::make_unique<PipelineBarrierCommand>();
 	command->SetParameters(parameters);
-	command->m_resourceReferences = std::move(resourceReferences);
+	command->m_resourceReferences = std::move(inData.resourceReferences);
 	return command;
 }
 
@@ -1333,10 +1250,22 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		}
 	}
 
-	_DestroyManagedRenderPasses();
-	m_compiledPlan = {};
-	_CreateManagedRenderPasses();
-	_BuildCompiledGraphPlan();
+	std::vector<ManagedRenderPass> dynamicRenderPasses;
+	dynamicRenderPasses.reserve(m_compiledPlan.dynamicRenderPasses.size());
+	for (const auto* group : m_compiledPlan.dynamicRenderPasses)
+	{
+		dynamicRenderPasses.push_back(_CreateManagedRenderPass(*group));
+	}
+
+	std::vector<std::unique_ptr<Command>> dynamicBarrierCommands;
+	dynamicBarrierCommands.reserve(m_compiledPlan.dynamicBarriers.size());
+	for (const DynamicBarrier& barrier : m_compiledPlan.dynamicBarriers)
+	{
+		// Keep the original command's combined stage scopes for mixed batches.
+		BarrierCommandData data = *barrier.fixedData;
+		_CollectBarrierData(barrier.plans, BarrierCommandMode::NORMAL, data);
+		dynamicBarrierCommands.push_back(_CreateBarrierCommand(std::move(data)));
+	}
 
 	std::vector<std::unique_ptr<QueueDependency>> queueSyncDependencies;
 	bool submissionStarted = false;
@@ -1354,22 +1283,14 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		queueSyncDependencies.push_back(std::make_unique<QueueDependency>());
 	}
 
-	auto funcAppendCompiledCommands = [](const std::vector<std::unique_ptr<Command>>& inCommands, CommandBuffer& inCommandBuffer) -> bool
+	auto appendBarrier = [&](const CompiledBarrier& inBarrier, CommandBuffer& inCommandBuffer)
 	{
-		if (inCommands.empty())
+		const Command* command = inBarrier.dynamicIndex == INVALID_INDEX
+			? inBarrier.command.get() : dynamicBarrierCommands[inBarrier.dynamicIndex].get();
+		if (command != nullptr)
 		{
-			return false;
+			inCommandBuffer._AppendCommands(&command, 1);
 		}
-
-		std::vector<const Command*> commands;
-		commands.reserve(inCommands.size());
-		for (const std::unique_ptr<Command>& command : inCommands)
-		{
-			CHECK_TRUE(command != nullptr, "Compiled render graph command cannot be null!");
-			commands.push_back(command.get());
-		}
-		inCommandBuffer._AppendCommands(commands.data(), commands.size());
-		return true;
 	};
 
 	auto funcFillSyncInfo = [&](const std::vector<uint32_t>& inWaits, const std::vector<uint32_t>& inSignals)->SubmissionSyncInfo
@@ -1414,54 +1335,37 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 			const CompiledSubmitBatch& submitBatch = m_compiledPlan.submitBatches[submitIndex];
 			CommandBuffer graphicsCommandBuffer;
 			CommandBuffer computeCommandBuffer;
-			bool hasGraphicsCommands = false;
-			bool hasComputeCommands = false;
 
-			for (const CompiledPassGroup& group : submitBatch.graphicsGroups)
+			auto appendGroups = [&](const std::vector<CompiledPassGroup>& inGroups, CommandBuffer& inCommandBuffer)
 			{
-				const std::vector<PassIndex>& passBatch = group.passes;
-				CHECK_TRUE(!passBatch.empty(), "Render graph graphics batch cannot be empty!");
-
-				hasGraphicsCommands = funcAppendCompiledCommands(group.prologueCommands, graphicsCommandBuffer) || hasGraphicsCommands;
-
-				if (group.managedRenderPass != INVALID_INDEX)
+				for (const CompiledPassGroup& group : inGroups)
 				{
-					CHECK_TRUE(group.managedRenderPass < m_managedRenderPasses.size(), "Invalid compiled managed render pass index!");
-					ManagedRenderPass* managedRenderPass = &m_managedRenderPasses[group.managedRenderPass];
-					_AppendRenderPassCommands(passBatch, *managedRenderPass, graphicsCommandBuffer);
-					hasGraphicsCommands = true;
-				}
-				else
-				{
-					for (PassIndex passIndex : passBatch)
+					appendBarrier(group.queueAcquire, inCommandBuffer);
+					appendBarrier(group.prologue, inCommandBuffer);
+					if (group.renderPass.has_value())
 					{
-						_AppendPassCommands(passIndex, graphicsCommandBuffer);
-						hasGraphicsCommands = true;
+						_AppendRenderPassCommands(group, group.renderPass.value(), inCommandBuffer);
 					}
+					else if (group.dynamicRenderPass != INVALID_INDEX)
+					{
+						_AppendRenderPassCommands(group, dynamicRenderPasses[group.dynamicRenderPass], inCommandBuffer);
+					}
+					else
+					{
+						for (PassIndex passIndex : group.passes)
+						{
+							_AppendPassCommands(passIndex, inCommandBuffer);
+						}
+					}
+					appendBarrier(group.epilogue, inCommandBuffer);
+					appendBarrier(group.queueRelease, inCommandBuffer);
 				}
+			};
 
-				hasGraphicsCommands = funcAppendCompiledCommands(group.epilogueCommands, graphicsCommandBuffer) || hasGraphicsCommands;
-				hasGraphicsCommands = funcAppendCompiledCommands(group.queueReleaseCommands, graphicsCommandBuffer) || hasGraphicsCommands;
-			}
+			appendGroups(submitBatch.graphicsGroups, graphicsCommandBuffer);
+			appendGroups(submitBatch.computeGroups, computeCommandBuffer);
 
-			for (const CompiledPassGroup& group : submitBatch.computeGroups)
-			{
-				CHECK_TRUE(!group.passes.empty(), "Render graph compute group cannot be empty!");
-				CHECK_TRUE(group.managedRenderPass == INVALID_INDEX, "Compute pass group cannot use a managed render pass!");
-
-				hasComputeCommands = funcAppendCompiledCommands(group.prologueCommands, computeCommandBuffer) || hasComputeCommands;
-
-				for (PassIndex passIndex : group.passes)
-				{
-					_AppendPassCommands(passIndex, computeCommandBuffer);
-					hasComputeCommands = true;
-				}
-
-				hasComputeCommands = funcAppendCompiledCommands(group.epilogueCommands, computeCommandBuffer) || hasComputeCommands;
-				hasComputeCommands = funcAppendCompiledCommands(group.queueReleaseCommands, computeCommandBuffer) || hasComputeCommands;
-			}
-
-			if (hasGraphicsCommands)
+			if (!submitBatch.graphicsGroups.empty())
 			{
 				SubmissionSyncInfo syncInfo = funcFillSyncInfo(submitBatch.graphicsWaitSyncs, submitBatch.graphicsSignalSyncs);
 				funcAppendExternalSync(syncInfo, submitIndex, RenderGraph::QueueType::GRAPHICS);
@@ -1471,7 +1375,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 				}
 				submitGraphBatch(QueueFamilyType::GRAPHICS, std::move(graphicsCommandBuffer), syncInfo);
 			}
-			if (hasComputeCommands)
+			if (!submitBatch.computeGroups.empty())
 			{
 				SubmissionSyncInfo syncInfo = funcFillSyncInfo(submitBatch.computeWaitSyncs, submitBatch.computeSignalSyncs);
 				funcAppendExternalSync(syncInfo, submitIndex, RenderGraph::QueueType::COMPUTE);

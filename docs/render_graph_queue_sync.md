@@ -115,7 +115,11 @@ pass 回调通过 Graph 提供的命令缓冲录制。
 
 `BuildResult::GetBufferIndex()` 和 `GetImageIndex()` 返回活跃资源的物理索引。同一物理资源的别名共享索引。未声明的名称和没有活跃访问的资源分别报错。被裁 Pass 仍可按名称查询，其访问记录保留资源名称，物理索引为 `INVALID_INDEX`。
 
-每次 `Execute()` 都必须通过 `ExecuteInfo::SetUpPass()` 提供所有 active pass 的 process；pass process 和 clear-value override 不会沿用上一次 Execute 的配置。包含 external Vulkan handle 的 barrier command、image view 和 framebuffer 在 `Execute()` 绑定外部资源后准备。Internal resource 会跨 Execute 保留；调用者必须在同一 Instance 再次 Execute 或销毁前完成上一次 Execute。Swapchain size 改变时，应在相关 GPU 工作完成后重建整个 Instance。
+`RenderGraphInstance` 构造时准备提交批次、Pass 分组、队列同步边、内部资源 barrier，以及仅使用内部附件的 RenderPass 和 framebuffer 描述。同一实例后续的 `Execute()` 复用这些数据。
+
+每次 `Execute()` 都要求通过 `ExecuteInfo::SetUpPass()` 提供所有活跃 Pass 的回调。清屏覆盖值、外部资源绑定和同步对象也取自当次的 `ExecuteInfo`。外部资源的 handle、stage、access 和 layout 决定当次的 barrier。含外部附件的 RenderPass 和 framebuffer 描述根据实际绑定的图像格式、样本数、尺寸和 view 准备。
+
+Internal resource 会跨 Execute 保留。调用者必须在同一 Instance 再次 Execute 或销毁前完成上一次 Execute。Swapchain size 改变时，应在相关 GPU 工作完成后重建整个 Instance。
 
 ## Dependency 语义
 
