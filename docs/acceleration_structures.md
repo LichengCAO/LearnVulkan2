@@ -660,7 +660,7 @@ GPU-sized allocations and consumes the resulting CLAS in a dependent BLAS build.
 
 ```powershell
 $env:LEARN_VULKAN_CLAS_GPU_TESTS = '1'
-ctest --test-dir build -C Debug --output-on-failure -V -R '^learn_vulkan_tests$'
+ctest --test-dir out/build/vcpkg -C Debug --output-on-failure -V -R '^learn_vulkan_tests$'
 Remove-Item Env:LEARN_VULKAN_CLAS_GPU_TESTS
 ```
 

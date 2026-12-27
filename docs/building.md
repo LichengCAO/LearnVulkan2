@@ -17,11 +17,13 @@ git submodule update --init
 
 ```powershell
 cmake --preset vcpkg -A x64
-cmake --build build --config Debug
-ctest --test-dir build -C Debug --output-on-failure --no-tests=error
+cmake --build out/build/vcpkg --config Debug
+ctest --test-dir out/build/vcpkg -C Debug --output-on-failure --no-tests=error
 ```
 
 [run_cmake.bat](../run_cmake.bat) combines submodule initialization and preset configuration. Run the build and CTest commands separately.
+
+Local build trees are kept under `out/build/`. Older build trees are preserved in `out/build/archive/` as reference artifacts. Their CMake caches contain the original absolute paths, so configure a fresh build in one of the documented directories instead of building an archived tree.
 
 The default build creates `learn_vulkan_runtime` (linked as `LVK2::lvk2`) and registers `rhi_host_tests` and `learn_vulkan_tests`. Static GLFW builds also register `window_owner_tests`.
 
@@ -30,9 +32,9 @@ The default build creates `learn_vulkan_runtime` (linked as `LVK2::lvk2`) and re
 Use a separate build directory to check reflection and pipeline descriptions without building the Vulkan runtime.
 
 ```powershell
-cmake --preset vcpkg -A x64 -B build_host -DLEARN_VULKAN_BUILD_DEVICE=OFF
-cmake --build build_host --config Debug
-ctest --test-dir build_host -C Debug --output-on-failure --no-tests=error
+cmake --preset vcpkg -A x64 -B out/build/host-only -DLEARN_VULKAN_BUILD_DEVICE=OFF
+cmake --build out/build/host-only --config Debug
+ctest --test-dir out/build/host-only -C Debug --output-on-failure --no-tests=error
 ```
 
 This runs `rhi_host_tests`. Both test configurations require shaderc. If CMake cannot find it, set `SHADERC_INCLUDE_DIR` to the directory containing `shaderc/shaderc.hpp` and `SHADERC_LIBRARY` to the full library path. For shared shaderc on Windows, make `shaderc_shared.dll` available on `PATH` or set `SHADERC_RUNTIME_LIBRARY` to its full path.

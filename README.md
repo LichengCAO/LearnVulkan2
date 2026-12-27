@@ -9,8 +9,8 @@ On Windows x64, follow the [setup instructions](docs/building.md) for Visual Stu
 ```powershell
 git submodule update --init
 cmake --preset vcpkg -A x64
-cmake --build build --config Debug
-ctest --test-dir build -C Debug --output-on-failure --no-tests=error
+cmake --build out/build/vcpkg --config Debug
+ctest --test-dir out/build/vcpkg -C Debug --output-on-failure --no-tests=error
 ```
 
 For a smaller build, run just the [Host tests](docs/building.md#host-only-build).

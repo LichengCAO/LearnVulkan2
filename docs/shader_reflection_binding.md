@@ -426,8 +426,8 @@ test executables.
 
 ~~~powershell
 cmake --preset vcpkg -A x64
-cmake --build build --config Debug --parallel 8
-ctest --test-dir build -C Debug --output-on-failure --no-tests=error
+cmake --build out/build/vcpkg --config Debug --parallel 8
+ctest --test-dir out/build/vcpkg -C Debug --output-on-failure --no-tests=error
 ~~~
 
 GPU testing is opt-in and requires a Vulkan 1.3 graphics/compute queue,

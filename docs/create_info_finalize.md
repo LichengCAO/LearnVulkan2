@@ -86,9 +86,9 @@ Simple Buffer/Image/Sampler CreateInfos do not require Finalize. Samplers are cr
 In a configured C++20 toolchain with shaderc and Vulkan headers available:
 
 ```text
-cmake -S . -B build_host -DLEARN_VULKAN_BUILD_DEVICE=OFF
-cmake --build build_host
-ctest --test-dir build_host --output-on-failure
+cmake --preset vcpkg -B out/build/host-only -DLEARN_VULKAN_BUILD_DEVICE=OFF
+cmake --build out/build/host-only
+ctest --test-dir out/build/host-only --output-on-failure
 ```
 
 This builds `rhi_host` and its tests using Vulkan headers, GLM headers, SPIRV-Reflect and shaderc. It does not configure or link the window system, Vulkan loader, VMA or device runtime. A normal Device-enabled build also runs these Host tests alongside the existing regression suite.
