@@ -12,13 +12,8 @@ auto GetInstanceRequiredExtensions() -> std::vector<const char*>
 {
 	uint32_t glfwExtensionsCount = 0;
 	const char** glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionsCount);
-	std::vector<const char*> requiredExtensions;
-
-	for (uint32_t i = 0; i < glfwExtensionsCount; ++i) {
-		requiredExtensions.emplace_back(glfwExtensions[i]);
-	}
-	requiredExtensions.emplace_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-	requiredExtensions.emplace_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+	CHECK_TRUE(glfwExtensions && glfwExtensionsCount, "GLFW Vulkan surface extensions are unavailable!");
+	std::vector<const char*> requiredExtensions(glfwExtensions, glfwExtensions + glfwExtensionsCount);
 	requiredExtensions.emplace_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 	return requiredExtensions;
 }
@@ -43,11 +38,14 @@ auto FindQueueFamilies(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface) ->
 			indices.transferFamily = i;
 
 		VkBool32 supportPresent = VK_FALSE;
-		vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, &supportPresent);
+		VK_CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, &supportPresent),
+			"Failed to query queue presentation support!");
 		if (supportPresent)
 			indices.presentFamily = i;
 		if (indices.isComplete()) break;
 	}
+	if (!indices.transferFamily)
+		indices.transferFamily = indices.graphicsAndComputeFamily;
 	return indices;
 }
 
@@ -301,7 +299,6 @@ void MyDevice::CoreOwner::Create(GLFWwindow* window)
 	CHECK_TRUE(familyIndices.isComplete(), "Failed to find all queue families");
 
 	device = CreateLogicalDevice(std::move(physicalDevice), familyIndices);
-	dispatchTable = device.make_table();
 	volkLoadDevice(device.device);
 	vkGetDeviceQueue(device.device, familyIndices.presentFamily.value(), 0, &presentQueue);
 	vkGetDeviceQueue(device.device, familyIndices.graphicsFamily.value(), 0, &graphicsQueue);

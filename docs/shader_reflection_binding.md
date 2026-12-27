@@ -440,4 +440,4 @@ frames and two slots, checking shader record payloads, bindings and recycling.
 It reports a skip when the ray tracing extensions or features are unavailable.
 Configure with `-DLEARN_VULKAN_GPU_TESTS=ON` to register the additional
 `learn_vulkan_gpu_tests` CTest run. For an existing build, run
-`cmake -E env LEARN_VULKAN_GPU_TESTS=1 ./bin/learn_vulkan_tests.exe`.
+`cmake -E env LEARN_VULKAN_GPU_TESTS=1 ctest --test-dir out/build/vcpkg -C Debug -R '^learn_vulkan_tests$' -V`.

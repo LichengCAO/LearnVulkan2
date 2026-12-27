@@ -5,7 +5,7 @@
 Install Git, CMake 3.22 or newer and Visual Studio 2022 with the Desktop development with C++ workload and a Windows SDK. The [vcpkg preset](../CMakePresets.json) uses the Visual Studio 2022 generator and the `x64-windows` triplet.
 
 1. [Set up vcpkg](https://learn.microsoft.com/en-us/vcpkg/get_started/get-started) and set `VCPKG_ROOT` to the directory containing `scripts/buildsystems/vcpkg.cmake`.
-2. Install a recent [Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows) with Vulkan headers, shaderc and glslangValidator. Set `VULKAN_SDK` to the SDK root. The [shader build rules](../res/CMakeLists.txt) use `VK_SDK_PATH` to locate `Bin/glslangValidator.exe`.
+2. Install a recent [Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows) with Vulkan headers, shaderc and glslangValidator. Set `VULKAN_SDK` to the SDK root. The [shader build rules](../res/CMakeLists.txt) look for glslangValidator under `VK_SDK_PATH` or `VULKAN_SDK`.
 3. Open PowerShell in the repository root. Set the second SDK variable and fetch the pinned dependencies.
 
 ```powershell
@@ -24,6 +24,8 @@ ctest --test-dir out/build/vcpkg -C Debug --output-on-failure --no-tests=error
 [run_cmake.bat](../run_cmake.bat) combines submodule initialization and preset configuration. Run the build and CTest commands separately.
 
 Local build trees are kept under `out/build/`. Older build trees are preserved in `out/build/archive/` as reference artifacts. Their CMake caches contain the original absolute paths, so configure a fresh build in one of the documented directories instead of building an archived tree.
+
+Visual Studio places Debug executables in `out/build/vcpkg/bin/Debug/`. For a different C++20 toolchain, configure a fresh tree with `cmake -S . -B out/build/custom`. For single-config generators, add `-DCMAKE_BUILD_TYPE=Debug` at configure time. Use that same tree for build and CTest.
 
 The default build creates `learn_vulkan_runtime` (linked as `LVK2::lvk2`) and registers `rhi_host_tests` and `learn_vulkan_tests`. Static GLFW builds also register `window_owner_tests`.
 

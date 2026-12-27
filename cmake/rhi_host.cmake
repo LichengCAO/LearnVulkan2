@@ -2,7 +2,7 @@ option(LEARN_VULKAN_BUILD_DEVICE "Build the Vulkan runtime and device regression
 
 if(NOT TARGET Vulkan::Headers)
     find_path(LEARN_VULKAN_INCLUDE_DIR NAMES vulkan/vk_platform.h
-        HINTS "$ENV{VULKAN_SDK}/Include" "$ENV{VK_SDK_PATH}/Include")
+        HINTS "${SHADERC_INCLUDE_DIR}" ENV VULKAN_SDK ENV VK_SDK_PATH PATH_SUFFIXES include)
     if(LEARN_VULKAN_INCLUDE_DIR)
         add_library(Vulkan::Headers INTERFACE IMPORTED)
         set_target_properties(Vulkan::Headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${LEARN_VULKAN_INCLUDE_DIR}")
@@ -36,15 +36,15 @@ endif()
 # Reflection and loading precompiled SPIR-V do not require the GLSL compiler.
 if(LVK2_ENABLE_SHADER_COMPILER OR LVK2_BUILD_TESTS)
     find_path(SHADERC_INCLUDE_DIR NAMES shaderc/shaderc.hpp
-        HINTS "$ENV{VK_SDK_PATH}/Include" "$ENV{VULKAN_SDK}/Include")
+        HINTS ENV VK_SDK_PATH ENV VULKAN_SDK PATH_SUFFIXES include)
     find_library(SHADERC_LIBRARY NAMES shaderc_shared shaderc_combined
-        HINTS "$ENV{VK_SDK_PATH}/Lib" "$ENV{VULKAN_SDK}/Lib")
+        HINTS ENV VK_SDK_PATH ENV VULKAN_SDK PATH_SUFFIXES lib)
     if(NOT SHADERC_INCLUDE_DIR OR NOT SHADERC_LIBRARY)
         message(FATAL_ERROR "LVK2 tests and runtime shader compilation require shaderc. Set SHADERC_INCLUDE_DIR and SHADERC_LIBRARY.")
     endif()
-    if(WIN32 AND SHADERC_LIBRARY MATCHES "shaderc_shared")
+    if(WIN32 AND SHADERC_LIBRARY MATCHES "shaderc_shared(d)?[.]lib$")
         find_file(SHADERC_RUNTIME_LIBRARY NAMES shaderc_shared.dll shaderc_sharedd.dll
-            HINTS "$ENV{VK_SDK_PATH}/Bin" "$ENV{VULKAN_SDK}/Bin")
+            HINTS ENV VK_SDK_PATH ENV VULKAN_SDK PATH_SUFFIXES bin)
     endif()
 
     add_library(LVK2::shaderc UNKNOWN IMPORTED)

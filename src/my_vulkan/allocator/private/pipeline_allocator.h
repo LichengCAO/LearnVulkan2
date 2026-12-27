@@ -92,16 +92,14 @@ public:
 	void Create(VkDevice inDevice);
 	auto IsCreated() const noexcept -> bool { return m_vkDevice != VK_NULL_HANDLE; }
 	// Callers synchronize all accesses to this cache and the supplied VkPipelineCache.
-	// Use a null deferred operation for synchronous creation.
+	// Creation is synchronous and always uses a null deferred operation.
 	// Returned handles are borrowed until Destroy().
 	auto AllocateRayTracingPipelineWithResult(
 		const VkRayTracingPipelineCreateInfoKHR& inCreateInfo,
-		VkPipelineCache inCache,
-		VkDeferredOperationKHR inDeferredOperation) -> std::pair<VkPipeline, VkResult>;
+		VkPipelineCache inCache) -> std::pair<VkPipeline, VkResult>;
 	auto AllocateRayTracingPipeline(
 		const VkRayTracingPipelineCreateInfoKHR& inCreateInfo,
-		VkPipelineCache inCache,
-		VkDeferredOperationKHR inDeferredOperation) -> VkPipeline;
+		VkPipelineCache inCache) -> VkPipeline;
 	auto FreeRayTracingPipeline(VkPipeline& inoutPipeline) -> bool;
 	auto HasRayTracingPipeline(VkPipeline inPipeline) const -> bool;
 	void Destroy();

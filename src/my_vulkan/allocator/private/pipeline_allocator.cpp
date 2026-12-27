@@ -430,24 +430,22 @@ void RayTracingPipelineAllocator::Create(VkDevice inDevice)
 
 auto RayTracingPipelineAllocator::AllocateRayTracingPipelineWithResult(
 	const VkRayTracingPipelineCreateInfoKHR& inCreateInfo,
-	VkPipelineCache inCache,
-	VkDeferredOperationKHR inDeferredOperation) -> std::pair<VkPipeline, VkResult>
+	VkPipelineCache inCache) -> std::pair<VkPipeline, VkResult>
 {
 	CHECK_TRUE(m_vkDevice != VK_NULL_HANDLE, "Ray tracing pipeline allocator is not created!");
 	return GetOrCreatePipeline(m_vkDevice, m_entries, m_hashMask, MakeRayTracingKey(inCreateInfo),
 		[&](VkPipeline* output) -> VkResult
 		{
-			return vkCreateRayTracingPipelinesKHR(m_vkDevice, inDeferredOperation, inCache,
+			return vkCreateRayTracingPipelinesKHR(m_vkDevice, VK_NULL_HANDLE, inCache,
 				1, &inCreateInfo, nullptr, output);
 		});
 }
 
 auto RayTracingPipelineAllocator::AllocateRayTracingPipeline(
 	const VkRayTracingPipelineCreateInfoKHR& inCreateInfo,
-	VkPipelineCache inCache,
-	VkDeferredOperationKHR inDeferredOperation) -> VkPipeline
+	VkPipelineCache inCache) -> VkPipeline
 {
-	auto [pipeline, result] = AllocateRayTracingPipelineWithResult(inCreateInfo, inCache, inDeferredOperation);
+	auto [pipeline, result] = AllocateRayTracingPipelineWithResult(inCreateInfo, inCache);
 	VK_CHECK(result, "Failed to allocate ray tracing pipeline!");
 
 	return pipeline;

@@ -89,6 +89,7 @@ class MyDevice final
     friend void ShaderDetail::CreateStages(const ShaderDetail::FinalizedShaders&,
         std::vector<std::unique_ptr<ShaderModule>>&, std::vector<VkPipelineShaderStageCreateInfo>&);
 	friend class BeginRenderPassCommand;
+	friend class MyGUI;
 public:
 	struct QueueFamilyIndices
 	{
@@ -136,7 +137,6 @@ private:
 	{
 		vkb::Instance instance;
 		vkb::Device device;
-		vkb::DispatchTable dispatchTable;
 		QueueFamilyIndices familyIndices;
 		VkQueue presentQueue = VK_NULL_HANDLE;
 		VkQueue graphicsQueue = VK_NULL_HANDLE;

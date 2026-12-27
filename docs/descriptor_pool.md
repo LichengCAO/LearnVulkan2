@@ -137,9 +137,7 @@ Dynamic entries retain binding snapshots, including image views. Standalone
 and combined image samplers use the borrowed `VkSampler` value in both the
 hash and the full comparison. After preparation, reassigning a wrapper cannot
 change an existing key. Preparing another request reads its current handle
-without consulting the Device sampler cache. Buffer, buffer-view and
-acceleration structure bindings still use wrapper identity. Avoid reusing
-those addresses for other resources while their entries can be reused.
+without consulting the Device sampler cache.
 
 Reset clears the cache before resetting native pages, so even a failed reset can release those
 views. Destroy reclaims pages before dropping descriptions. Both paths share
@@ -151,6 +149,13 @@ User-pool `Allocate()` creates an independent allocation for explicit `Free()`.
 Dynamic-pool `GetOrAllocateTransient()` may reuse a cached allocation and returns
 a handle valid until whole-pool recycling. `Transient` follows the pool's
 lifecycle; it does not prescribe a one-frame lifetime.
+
+The dynamic cache records each binding and array element together with its
+resource identity, buffer offset and range, image layout, and sampler handle as
+applicable. Moving a Buffer preserves its identity. A newly created resource
+gets a new identity even when the driver reuses a native handle. Each cached
+set retains its image views. Callers keep buffers, buffer views and acceleration
+structures alive through their GPU uses.
 
 Both types grow across multiple native pools, preserve the previous default
 budgets, and enlarge a new pool to accommodate an oversized layout. User pools

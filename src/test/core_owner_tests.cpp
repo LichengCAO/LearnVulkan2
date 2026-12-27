@@ -15,7 +15,7 @@ static_assert(std::is_same_v<decltype(std::declval<Facade>().GetVkPhysicalDevice
 static_assert(std::is_same_v<decltype(std::declval<Facade>().GetVkDevice()), VkDevice>);
 static_assert(std::is_same_v<decltype(std::declval<Facade>().GetQueueFamilyIndices()), const MyDevice::QueueFamilyIndices&>);
 
-enum class Fail { Surface, MissingTransfer, LogicalDevice, Semaphore, Never };
+enum class Fail { Surface, MissingCompute, LogicalDevice, Semaphore, Never };
 enum class Release { Semaphore, Swapchain, Sampler, Device, Surface, Messenger, Instance };
 
 struct Driver
@@ -26,6 +26,7 @@ struct Driver
     VkSurfaceKHR surface{};
     VkPhysicalDevice physical{};
     VkDevice device{};
+    bool universalQueue = false;
     bool invalid = false;
     bool injected = false;
     unsigned waits = 0;
@@ -157,10 +158,11 @@ void VKAPI_PTR GetPhysicalDeviceFeatures2(VkPhysicalDevice physical, VkPhysicalD
 
 void VKAPI_PTR GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice, uint32_t* count, VkQueueFamilyProperties* out)
 {
-    if (driver.fail == Fail::MissingTransfer) driver.injected = true;
-    *count = driver.fail == Fail::MissingTransfer ? 1 : 2;
+    if (driver.fail == Fail::MissingCompute) driver.injected = true;
+    *count = driver.universalQueue ? 1 : 2;
     if (!out) return;
     out[0] = {VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 1};
+    if (driver.fail == Fail::MissingCompute) out[0].queueFlags = VK_QUEUE_GRAPHICS_BIT;
     if (*count == 2) out[1] = {VK_QUEUE_TRANSFER_BIT, 1};
 }
 
@@ -201,7 +203,7 @@ auto VKAPI_PTR GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfa
 auto VKAPI_PTR CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info, const VkAllocationCallbacks*,
     VkDevice* out) -> VkResult
 {
-    CHECK_TRUE(physical == driver.physical && info->queueCreateInfoCount == 2);
+    CHECK_TRUE(physical == driver.physical && info->queueCreateInfoCount == (driver.universalQueue ? 1u : 2u));
     if (driver.fail == Fail::LogicalDevice)
     {
         driver.injected = true;
@@ -411,7 +413,7 @@ void RunCoreOwnerTests()
     auto& device = MyDevice::GetInstance();
     CheckEmpty(device);
     CheckRollback(device, Fail::Surface, {Messenger, Instance});
-    CheckRollback(device, Fail::MissingTransfer, {Surface, Messenger, Instance});
+    CheckRollback(device, Fail::MissingCompute, {Surface, Messenger, Instance});
     CheckRollback(device, Fail::LogicalDevice, {Surface, Messenger, Instance});
     CheckRollback(device, Fail::Semaphore, {Swapchain, Device, Surface, Messenger, Instance});
 
@@ -419,6 +421,7 @@ void RunCoreOwnerTests()
     VkDevice previous{};
     for (int attempt = 0; attempt != 2; ++attempt)
     {
+        driver.universalQueue = attempt == 1;
         driver.releases.clear();
         device.Create();
         const auto instance = device.GetVkInstance();
@@ -430,11 +433,14 @@ void RunCoreOwnerTests()
         CHECK_TRUE(instance && instance == driver.instance && surface && surface == driver.surface &&
             physical && physical == driver.physical && logical && logical == driver.device && logical != previous &&
             device.GetVkDevice() == logical && driver.releases.empty(), "Create must expose the current native handles!");
+        const uint32_t transfer = driver.universalQueue ? 0u : 1u;
         CHECK_TRUE(families.isComplete() && families.graphicsFamily == 0 && families.graphicsAndComputeFamily == 0 &&
-            families.presentFamily == 0 && families.transferFamily == 1 &&
+            families.presentFamily == 0 && families.transferFamily == transfer &&
             device.GetQueueOfType(QueueFamilyType::GRAPHICS) == Handle<VkQueue>(6) &&
             device.GetQueueOfType(QueueFamilyType::COMPUTE) == Handle<VkQueue>(6) &&
-            device.GetQueueByQueueFamilyIndex(1) == Handle<VkQueue>(7), "Unexpected queue aliases or families!");
+            device.GetQueueOfType(QueueFamilyType::TRANSFER) == Handle<VkQueue>(6 + transfer) &&
+            device.GetQueueByQueueFamilyIndex(transfer) == Handle<VkQueue>(6 + transfer),
+            "Transfer must use its dedicated family when available and fall back to a graphics/compute queue!");
         VkPhysicalDeviceRayTracingPipelinePropertiesKHR ray{};
         device.GetPhysicalDeviceRayTracingProperties(ray);
         CHECK_TRUE(device.GetCachedPhysicalDeviceProperties().deviceID == driver.generation &&

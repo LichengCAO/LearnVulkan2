@@ -144,11 +144,11 @@ struct RayTracingInput : StageData
     auto Stage() -> VkPipelineShaderStageCreateInfo& { return stages[1]; }
     auto Allocate(Allocator& allocator, VkPipelineCache cache = Handle<VkPipelineCache>(2)) const -> VkPipeline
     {
-        return allocator.AllocateRayTracingPipeline(info, cache, VK_NULL_HANDLE);
+        return allocator.AllocateRayTracingPipeline(info, cache);
     }
     auto TryAllocate(Allocator& allocator) const -> std::pair<VkPipeline, VkResult>
     {
-        return allocator.AllocateRayTracingPipelineWithResult(info, Handle<VkPipelineCache>(2), VK_NULL_HANDLE);
+        return allocator.AllocateRayTracingPipelineWithResult(info, Handle<VkPipelineCache>(2));
     }
 };
 

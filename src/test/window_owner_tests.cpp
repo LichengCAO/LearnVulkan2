@@ -128,7 +128,12 @@ void glfwWaitEvents()
 }
 
 // The core suite supplies glfwCreateWindowSurface and the Vulkan loader.
-auto glfwGetRequiredInstanceExtensions(uint32_t* count) -> const char** { *count = 0; return nullptr; }
+auto glfwGetRequiredInstanceExtensions(uint32_t* count) -> const char**
+{
+    static const char* extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME};
+    *count = 1;
+    return extensions;
+}
 }
 
 namespace
@@ -189,6 +194,9 @@ struct WindowTestProbe
         stub.window.resize(device.GetWindow(), 0, 600);
         CHECK_TRUE(device.NeedRecreateSwapchain() && stub.waits == 0 && stub.idleCalls == 0,
             "Resize callbacks must signal without waiting!");
+        device.RecreateSwapchain();
+        CHECK_TRUE(stub.waits == 0 && stub.idleCalls == 0, "A closing window must not wait for a resize!");
+        stub.window.close = GLFW_FALSE;
         ExpectFailure([&] { device.RecreateSwapchain(); });
         CHECK_TRUE(stub.waits == 1 && stub.idleCalls == 1 && device.NeedRecreateSwapchain(),
             "A failed recreation must preserve the pending resize!");

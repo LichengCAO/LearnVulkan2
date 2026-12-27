@@ -61,7 +61,7 @@ their uses and synchronize any application callbacks separately.
 
 `MyDevice` remains the public entry point. Its private `CoreOwner` value
 keeps the Vulkan instance, surface, selected physical device, logical device,
-dispatch table, properties, negotiated features, queues and family indices
+properties, negotiated features, queues and family indices
 together. The handle getters read the vk-bootstrap objects directly.
 The window owns GLFW callbacks and the swapchain owns its current generation.
 Replacing a swapchain leaves the core handles unchanged.
@@ -85,7 +85,8 @@ the core, sets up allocators and caches, then creates the swapchain.
 Repeated creation of a live Device does nothing. Setup and rollback are
 synchronous. Before creation, after failed creation and after `Destroy()`,
 the four getters return null handles and the family indices are empty.
-Failure permits retry.
+Failure permits retry. If no dedicated transfer family is available,
+the graphics and compute family can also handle transfers.
 
 Use handles only during the successful Device lifetime that supplied them.
 Copies neither retain the Device nor change when it is destroyed. A saved
@@ -737,9 +738,11 @@ references. ShaderResources and DescriptorSetDesc continue to copy image views
 rather than retaining pointers to local view values.
 
 Command references move into the recording result before CPU command storage
-is cleared. Normal submissions transfer them into a frame completion callback
-before submission. The callback releases its references after all queues for
-that frame have completed, normally when the frame slot is reused.
+is cleared. After a successful submission, the frame slot retains the
+references until its queues complete and its callbacks run. A failed
+recording is discarded. Other recordings remain queued in order for retry
+if recording or submission fails. RenderGraph discards its own unsubmitted
+batch on failure because its synchronization edges expire with execution.
 `ExecuteCommandsAndWait()` uses its own HostFence completion callback. If the
 native wait fails, it resolves pending work before releasing its temporary
 command pool and propagating the error.
@@ -862,7 +865,9 @@ handles synchronously without waiting. Complete native use first.
 If Host bookkeeping fails during allocation, the allocator destroys an
 unpublished native handle. A reused semaphore remains available if tracking
 it fails. The free list grows before native creation so returning a semaphore
-needs no allocation. Completion resets the batch of covered fences before
+needs no allocation. Completion of a consumer can cover producer commands
+while the producer's native fence is still pending. Check that fence before
+recycling it. Completion resets the batch of ready fences before
 removing records or moving callbacks. A failed reset leaves records and
 callbacks pending for a retry after a recoverable error.
 
@@ -999,7 +1004,7 @@ uses, including GPU execution, before cache destruction. Wrappers do not retain
 the Device; surviving wrappers may safely be cleared or destroyed, but their
 old handles are invalid and have no validity tracking.
 
-## ShaderModule ownership
+## Shader module ownership
 
 Internal `ShaderModule` wrappers borrow VkShaderModule from the Device's private
 `VulkanDetail::ShaderModuleAllocator` and retain their own immutable
@@ -1133,13 +1138,12 @@ explicit `VK_FALSE` and `VK_TRUE` are distinct. The allocators reject other
 chains, including nested ones, and shader group capture/replay handles before
 lookup.
 
-Use a null deferred operation for synchronous ray tracing creation, as Programs
-do. Keep input structures and backing storage stable through the call. The
-caches copy key data on the CPU and retain no caller pointers. A supplied
-`VkPipelineCache` and deferred operation are forwarded on a miss and do not
-affect identity. Only `VK_SUCCESS` publishes a pipeline. The wrapper has no
-completion path for deferred work and cannot keep native output storage alive
-after returning. Do not pass an operation that could defer creation.
+Ray tracing creation is synchronous. `MyDevice::CreateRayTracingPipeline`
+rejects a non-null deferred operation before lookup. Keep input structures
+and backing storage stable through the call. The caches copy key data on
+the CPU and retain no caller pointers. A supplied `VkPipelineCache` is
+forwarded on a miss and does not affect identity. Only `VK_SUCCESS`
+publishes a pipeline.
 
 Callers serialize creation, lookup, release probes and teardown for each cache
 they access, and synchronize the supplied `VkPipelineCache` separately.

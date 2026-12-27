@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.22)
 project(learn_vulkan LANGUAGES C CXX)
 
+if(NOT DEFINED CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
+endif()
+if(NOT DEFINED CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
+endif()
+
 # A parent's BUILD_TESTING controls its own tests, not the LVK2 suite.
 set(LVK2_BUILD_TESTS OFF)
 if(PROJECT_IS_TOP_LEVEL)
@@ -20,9 +27,6 @@ option(LVK2_ENABLE_RENDER_GRAPH "Build RenderGraph support in LVK2::lvk2" OFF)
 
 add_subdirectory(external EXCLUDE_FROM_ALL)
 configure_file(src/config.h.in generated/config.h)
-if(PROJECT_IS_TOP_LEVEL)
-    add_subdirectory(res)
-endif()
 
 # The Host translation units are owned by rhi_host in both configurations.
 set(RUNTIME_SOURCES
@@ -62,7 +66,6 @@ set(RUNTIME_SOURCES
     src/my_vulkan/resource/sampler.cpp
     src/my_vulkan/swapchain_owner.cpp
     src/my_vulkan/window_owner.cpp
-    src/utility/hash_util.cpp
     src/utility/my_gui.cpp
     src/utility/task_scheduler.cpp
     src/utility/utils.cpp)
@@ -87,6 +90,10 @@ target_link_libraries(learn_vulkan_runtime
     PRIVATE lvk2_imgui enkiTS)
 if(MSVC)
     target_compile_options(learn_vulkan_runtime PRIVATE /EHsc)
+endif()
+
+if(PROJECT_IS_TOP_LEVEL)
+    add_subdirectory(res)
 endif()
 
 if(LVK2_BUILD_TESTS)

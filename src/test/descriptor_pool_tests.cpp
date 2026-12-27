@@ -5,6 +5,7 @@
 #include "my_vulkan/allocator/private/sampler_allocator.h"
 #include "my_vulkan/resource/descriptor.h"
 #include "my_vulkan/resource/private/dynamic_descriptor_pool.h"
+#include "clas_buffer_test_fixture.h"
 #include <atomic>
 #include <barrier>
 #include <mutex>
@@ -73,6 +74,7 @@ struct NativeState
     std::unordered_map<VkDescriptorSet, VkSampler> samplerWrites;
     uint32_t maxStorage = 0;
     VkImageLayout expectedLayouts[2] = { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkBuffer expectedBuffer = VK_NULL_HANDLE;
 };
 NativeState* state = nullptr;
 struct NativeCall
@@ -170,6 +172,12 @@ void VKAPI_PTR Update(VkDevice, uint32_t count, const VkWriteDescriptorSet* writ
         CHECK_TRUE(state->sets.contains(write.dstSet), "Writes must target a successfully allocated set!");
         CHECK_TRUE(write.sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET && write.descriptorCount == 1,
             "Each description item must produce one initialized write!");
+        if (write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        {
+            CHECK_TRUE(write.pBufferInfo && write.pBufferInfo->buffer == state->expectedBuffer,
+                "Storage descriptors must write the current native buffer!");
+            continue;
+        }
         if (write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || write.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
         {
             CHECK_TRUE(write.pImageInfo != nullptr && write.pImageInfo->sampler != VK_NULL_HANDLE &&
@@ -587,6 +595,10 @@ void TestTransientSamplerReassignment()
         current = first;
         CHECK_TRUE(pool.GetOrAllocateTransient(layout, desc) == original,
             "Resolving the original sampler again must reuse its previous transient set!");
+        if (type == VK_DESCRIPTOR_TYPE_SAMPLER) desc.SetSampler(0, first);
+        else desc.SetCombinedImageSampler(0, view, first);
+        CHECK_TRUE(pool.GetOrAllocateTransient(layout, desc) == original,
+            "A different sampler wrapper with the same handle must reuse its native binding!");
     }
 }
 
@@ -656,6 +668,47 @@ void TestDynamicAndRollback()
     CHECK_TRUE(destroyedViews == 1, "Freeing the last set must release its retained image view!");
     retaining.reset();
 }
+void TestDynamicBufferRebinding()
+{
+    ClasBufferTestFixture::Run([]
+    {
+        Environment environment;
+        DescriptorSetLayoutCreateInfo layoutInfo;
+        layoutInfo.SetBinding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT);
+        DescriptorSetLayout layout;
+        MyDevice::GetInstance().GetOrCreateDescriptorSetLayout(layout, layoutInfo);
+        BufferCreateInfo info;
+        info.SetBufferUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT).SetBufferSize(128);
+        Buffer buffer;
+        buffer.Create(info);
+        std::optional<Buffer> previous;
+        VulkanDetail::DynamicDescriptorPool pool;
+        pool.Create();
+
+        DescriptorSetDesc description;
+        description.SetBuffer(0, buffer);
+        const auto firstHandle = buffer.GetVkBuffer();
+        state->expectedBuffer = firstHandle;
+        const auto firstSet = pool.GetOrAllocateTransient(layout, description);
+        previous.emplace(std::move(buffer));
+        buffer.Create(info);
+        state->expectedBuffer = buffer.GetVkBuffer();
+        CHECK_TRUE(pool.GetOrAllocateTransient(layout, description) != firstSet,
+            "Rebinding a facade to another live buffer must create a distinct descriptor set!");
+        description.SetBuffer(0, *previous);
+        CHECK_TRUE(pool.GetOrAllocateTransient(layout, description) == firstSet,
+            "Moving the original buffer must preserve its cached bindings!");
+
+        previous.reset();
+        ClasBufferTestFixture::SetNextBufferHandle(firstHandle);
+        previous.emplace().Create(info);
+        state->expectedBuffer = firstHandle;
+        description.SetBuffer(0, *previous);
+        CHECK_TRUE(previous->GetVkBuffer() == firstHandle && pool.GetOrAllocateTransient(layout, description) != firstSet,
+            "Recreating a buffer with a recycled native handle must write a fresh descriptor set!");
+    });
+}
+
 void TestExternallySynchronizedPoolAccess()
 {
     Environment environment;
@@ -841,6 +894,7 @@ void RunDescriptorPoolTests()
     TestGrowthAndFailures();
     TestTransientSamplerReassignment();
     TestDynamicAndRollback();
+    TestDynamicBufferRebinding();
     TestExternallySynchronizedPoolAccess();
     TestIndependentPoolsOnDifferentThreads();
     TestPoolOwnershipHandoff();

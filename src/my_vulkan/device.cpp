@@ -61,6 +61,7 @@ void MyDevice::RecreateSwapchain()
 	{
 		const auto [width, height] = m_window.GetFramebufferSize();
 		if (width != 0 && height != 0) break;
+		if (m_window.ShouldClose()) return;
 		m_window.WaitEvents();
 	}
 	WaitIdle();
@@ -965,17 +966,18 @@ auto MyDevice::CreateComputePipeline(const VkComputePipelineCreateInfo& inCreate
 
 auto MyDevice::CreateRayTracingPipeline(const VkRayTracingPipelineCreateInfoKHR& inCreateInfo, VkPipelineCache inCache, VkDeferredOperationKHR inDeferredOperation, const VkAllocationCallbacks* pAllocator) -> VkPipeline
 {
+	CHECK_TRUE(inDeferredOperation == VK_NULL_HANDLE, "Synchronous ray tracing pipeline creation requires a null deferred operation!");
 	VkPipeline result = VK_NULL_HANDLE;
 
 	if (pAllocator == nullptr)
 	{
 		CHECK_TRUE(m_uptrRayTracingPipelineAllocator != nullptr, "Ray tracing pipeline allocator is not created!");
-		result = m_uptrRayTracingPipelineAllocator->AllocateRayTracingPipeline(inCreateInfo, inCache, inDeferredOperation);
+		result = m_uptrRayTracingPipelineAllocator->AllocateRayTracingPipeline(inCreateInfo, inCache);
 	}
 	else
 	{
 		VK_CHECK(
-			vkCreateRayTracingPipelinesKHR(GetVkDevice(), inDeferredOperation, inCache, 1, &inCreateInfo, pAllocator, &result),
+			vkCreateRayTracingPipelinesKHR(GetVkDevice(), VK_NULL_HANDLE, inCache, 1, &inCreateInfo, pAllocator, &result),
 			"Failed to create ray tracing pipeline!");
 	}
 

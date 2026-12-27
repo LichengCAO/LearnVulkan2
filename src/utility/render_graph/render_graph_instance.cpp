@@ -1246,7 +1246,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 	CHECK_TRUE(context.m_frameActive, "Render graph execution requires an active frame!");
 	auto hasPendingCommands = [&](QueueFamilyType queue) -> bool
 	{
-		return !context.m_queueRecordingStates[DeviceContext::_GetQueueIndex(queue)].pendingTickets.empty();
+		return !context.m_queueRecordingStates[DeviceContext::_GetQueueIndex(queue)].pendingRecordings.empty();
 	};
 	CHECK_TRUE(!(usesGraphicsQueue && hasPendingCommands(QueueFamilyType::GRAPHICS)) &&
 		!(usesComputeQueue && hasPendingCommands(QueueFamilyType::COMPUTE)),
@@ -1300,6 +1300,32 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 	}
 	std::vector<std::unique_ptr<QueueDependency>> queueSyncDependencies;
 	bool submitted = false;
+	auto submitGraphBatch = [&](QueueFamilyType queue, CommandBuffer&& commands, const SubmissionSyncInfo& syncInfo)
+	{
+		auto& pending = context.m_queueRecordingStates[DeviceContext::_GetQueueIndex(queue)].pendingRecordings;
+		CHECK_TRUE(pending.empty(), "Graph submissions require an empty queue!");
+		std::vector<CommandBuffer> buffers;
+		buffers.push_back(std::move(commands));
+		context.CommitCommandsToQueue(queue, std::move(buffers));
+		try
+		{
+			context.SubmitQueue(queue, syncInfo);
+			submitted = true;
+		}
+		catch (...)
+		{
+			// A graph batch cannot be retried after its synchronization edges expire.
+			// SubmitQueue may have failed before joining the recording worker.
+			if (!pending.empty())
+			{
+				auto recording = std::move(pending.back());
+				pending.pop_back();
+				if (const auto* ticket = std::get_if<FrameSlot::RecordingTicket>(&recording))
+					context._GetCurrentFrameContext().TakeRecordingResult(*ticket);
+			}
+			throw;
+		}
+	};
 	try
 	{
 		queueSyncDependencies.reserve(m_compiledPlan.queueSyncEdges.size());
@@ -1421,11 +1447,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 			{
 				syncInfo.SetFence(*inExecuteInfo.m_graphicsCompletionFence);
 			}
-			std::vector<CommandBuffer> buffers;
-			buffers.push_back(std::move(graphicsCommandBuffer));
-			context.CommitCommandsToQueue(QueueFamilyType::GRAPHICS, std::move(buffers));
-			context.SubmitQueue(QueueFamilyType::GRAPHICS, syncInfo);
-			submitted = true;
+			submitGraphBatch(QueueFamilyType::GRAPHICS, std::move(graphicsCommandBuffer), syncInfo);
 		}
 		if (hasComputeCommands)
 		{
@@ -1435,11 +1457,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 			{
 				syncInfo.SetFence(*inExecuteInfo.m_computeCompletionFence);
 			}
-			std::vector<CommandBuffer> buffers;
-			buffers.push_back(std::move(computeCommandBuffer));
-			context.CommitCommandsToQueue(QueueFamilyType::COMPUTE, std::move(buffers));
-			context.SubmitQueue(QueueFamilyType::COMPUTE, syncInfo);
-			submitted = true;
+			submitGraphBatch(QueueFamilyType::COMPUTE, std::move(computeCommandBuffer), syncInfo);
 		}
 	}
 		for (const std::unique_ptr<QueueDependency>& dependency : queueSyncDependencies)
