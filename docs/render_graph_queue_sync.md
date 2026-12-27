@@ -27,6 +27,14 @@ RenderGraph 的跨 queue 同步分为两类：
 
 同步使用 binary semaphore，不依赖 timeline semaphore。底层 semaphore 由 `SubmissionManager` 分配，并根据 submission frontier 延迟回收。
 
+## 内部资源的队列所有权
+
+`Build()` 按逻辑队列排列独占资源的交接，不读取 Device 的队列族。交接发生在源队列的最后一次访问之后、目标队列的第一次访问之前。Buffer 以整个资源为单位，Image 以 mip level 和 array layer 为单位。一次交接可覆盖目标队列随后对该资源的多次读取。
+
+实例根据实际队列族生成 Vulkan 命令。不同队列族之间使用匹配的 release 和 acquire barrier，并在 `ALL_COMMANDS` 阶段等待 semaphore。同队列族之间的资源交接等待目标访问所需的阶段，图像布局转换在目标队列执行。内部 Buffer 的创建仅支持 `VK_SHARING_MODE_EXCLUSIVE`。
+
+跨队列族交接的内部资源由每次 `Execute()` 的首次写入初始化。调用者仍须在再次执行前完成上一次执行的 GPU 工作。
+
 ## 外部资源声明
 
 外部资源创建时必须固定它在 RenderGraph 内的访问 queue：

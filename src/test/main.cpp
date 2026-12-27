@@ -307,32 +307,6 @@ struct RenderGraphTestProbe
 		return summary;
 	}
 
-	static auto CountQueueSyncPlansAfterLinkCullAndResolve(RenderGraph& inGraph) -> uint32_t
-	{
-		RenderGraph::BuildContext context = inGraph._CreateBuildContext();
-		inGraph._LinkPasses(context);
-		inGraph._CullPasses(context);
-		CHECK_TRUE(context.queueSyncPlans.empty(), "Link and cull should not resolve queue sync plans yet!");
-		inGraph._ResolveDependency(context);
-		return static_cast<uint32_t>(context.queueSyncPlans.size());
-	}
-
-	static auto SummarizeScheduledResourceBarriers(RenderGraph& inGraph) -> CrossQueueBuildSummary
-	{
-		RenderGraph::BuildContext context = inGraph._CreateBuildContext();
-		inGraph._LinkPasses(context);
-		inGraph._CullPasses(context);
-		inGraph._ResolveDependency(context);
-		RenderGraph::BuildResult result;
-		inGraph._BuildScheduleAndBatches(context, result);
-		inGraph._BuildResourceAliases(context, result);
-		inGraph._MaterializeResourceAliases(context);
-		inGraph._BuildScheduledResourceBarriers(context, result);
-		result.passes = std::move(context.passes);
-		inGraph.m_buildResult = std::move(result);
-		return SummarizeCrossQueueBuild(inGraph);
-	}
-
 	static auto GetBuiltBufferIndex(const RenderGraph& inGraph, const std::string& inName) -> RenderGraph::BufferIndex
 	{
 		return inGraph.m_buildResult.GetBufferIndex(inName);
@@ -1376,9 +1350,10 @@ namespace
 		readPass.SetNeverCull();
 		graph.AddPass("compute_read", readPass);
 
-		CHECK_TRUE(
-			RenderGraphTestProbe::CountQueueSyncPlansAfterLinkCullAndResolve(graph) == 1,
-			"Same mip should create one queue sync plan!");
+		graph.Build();
+		const auto summary = RenderGraphTestProbe::SummarizeCrossQueueBuild(graph);
+		CHECK_TRUE(summary.graphicsSignalPlanCount == 1 && summary.computeWaitPlanCount == 1,
+			"Cross-queue use of the same mip must signal and wait!");
 	}
 
 	void TestGraphicsToComputeImageDependencyBuildsCrossQueueSync()
@@ -1411,32 +1386,6 @@ namespace
 		CHECK_TRUE(summary.computeAcquireBarrierCount == 1, "Compute consumer should record one queue acquire barrier!");
 		CHECK_TRUE(summary.graphicsSignalPlanCount == 1, "Graphics producer should signal one queue sync plan!");
 		CHECK_TRUE(summary.computeWaitPlanCount == 1, "Compute consumer should wait on one queue sync plan!");
-	}
-
-	void TestResolveAndCullBuildActiveQueueSyncPlans()
-	{
-		RenderGraph graph;
-
-		RenderGraph::ImageInfo image;
-		image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-		graph.AddImage("image", image);
-
-		RenderGraph::BufferInfo output;
-		output.SetAsExternal(RenderGraph::QueueType::COMPUTE);
-		graph.AddBuffer("output", output);
-
-		RenderGraph::GraphicsPassInfo writePass;
-		writePass.AddStorageImage("image", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
-		graph.AddPass("graphics_write", writePass);
-
-		RenderGraph::ComputePassInfo readPass;
-		readPass.AddSampledImage("image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		readPass.AddDescriptorStorageBuffer("output", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		graph.AddPass("compute_read", readPass);
-
-		const uint32_t queueSyncPlanCount =
-			RenderGraphTestProbe::CountQueueSyncPlansAfterLinkCullAndResolve(graph);
-		CHECK_TRUE(queueSyncPlanCount == 1, "Active cross-queue dependency should build queue sync before scheduling!");
 	}
 
 	void TestComputeToGraphicsBufferDependencyBuildsCrossQueueSync()
@@ -1472,36 +1421,6 @@ namespace
 		CHECK_TRUE(summary.graphicsWaitPlanCount == 1, "Graphics consumer should wait on one queue sync plan!");
 	}
 
-	void TestScheduledResourceBarriersAssignCrossQueuePlansDirectly()
-	{
-		RenderGraph graph;
-
-		RenderGraph::ImageInfo image;
-		image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-		graph.AddImage("image", image);
-
-		RenderGraph::BufferInfo output;
-		output.SetAsExternal(RenderGraph::QueueType::COMPUTE);
-		graph.AddBuffer("output", output);
-
-		RenderGraph::GraphicsPassInfo writePass;
-		writePass.AddStorageImage("image", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
-		graph.AddPass("graphics_write", writePass);
-
-		RenderGraph::ComputePassInfo readPass;
-		readPass.AddSampledImage("image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		readPass.AddDescriptorStorageBuffer("output", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-		graph.AddPass("compute_read", readPass);
-
-		const RenderGraphTestProbe::CrossQueueBuildSummary summary =
-			RenderGraphTestProbe::SummarizeScheduledResourceBarriers(graph);
-		CHECK_TRUE(summary.submitBatchCount == 2, "Scheduled resource barrier walk should preserve submit splitting!");
-		CHECK_TRUE(summary.graphicsReleaseBarrierCount == 1, "Scheduled resource barrier walk should write queue release to source group!");
-		CHECK_TRUE(summary.computeAcquireBarrierCount == 1, "Scheduled resource barrier walk should write acquire barrier to target group!");
-		CHECK_TRUE(summary.graphicsSignalPlanCount == 1, "Scheduled resource barrier walk should assign queue signal to source group!");
-		CHECK_TRUE(summary.computeWaitPlanCount == 1, "Scheduled resource barrier walk should assign queue wait to target group!");
-	}
-
 	void TestCrossQueueWriteAfterWriteBuildsSync()
 	{
 		RenderGraph graph;
@@ -1534,7 +1453,7 @@ namespace
 		CHECK_TRUE(summary.computeWaitPlanCount == 1, "Cross-queue write-after-write should wait on one queue sync plan!");
 	}
 
-	void TestRenderGraphCrossQueueReleaseBaseline()
+	void TestRenderGraphCrossQueueReleaseFollowsLastSourceRead()
 	{
 		for (const bool addGraphicsReader : {false, true})
 		{
@@ -1610,9 +1529,24 @@ namespace
 			CHECK_TRUE(bufferReleased && computeWaits && computeAcquires,
 				"The compute reader must wait for graphics and acquire the released buffer!");
 			CHECK_TRUE(graphicsReaderScheduled == addGraphicsReader, "The added graphics reader must remain scheduled!");
-			if (bufferReleasedEarly)
-				std::cout << "[RenderGraph baseline] Cross-queue buffer release precedes the last graphics read.\n";
+			CHECK_TRUE(!bufferReleasedEarly, "The buffer release must follow the last graphics read!");
 		}
+	}
+
+	void TestRenderGraphRejectsConcurrentInternalBuffers()
+	{
+		RenderGraph graph;
+		RenderGraph::BufferInfo buffer;
+		buffer.SetSize(256);
+		buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		buffer.CustomizeSharingMode(VK_SHARING_MODE_CONCURRENT);
+		graph.AddBuffer("buffer", buffer);
+		RenderGraph::ComputePassInfo write;
+		write.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+		write.SetNeverCull();
+		graph.AddPass("write", write);
+
+		ExpectThrows([&] { graph.Build(); }, "require exclusive sharing mode");
 	}
 
 	void TestRenderGraphDeadScratchBaseline()
@@ -2534,11 +2468,10 @@ auto main(int argc, char** argv) -> int
 		TestExternalImageRejectsAccessFromAnotherQueue();
 		TestImageSubresourceCrossQueueSyncForSameMip();
 		TestGraphicsToComputeImageDependencyBuildsCrossQueueSync();
-		TestResolveAndCullBuildActiveQueueSyncPlans();
 		TestComputeToGraphicsBufferDependencyBuildsCrossQueueSync();
-		TestScheduledResourceBarriersAssignCrossQueuePlansDirectly();
 		TestCrossQueueWriteAfterWriteBuildsSync();
-		TestRenderGraphCrossQueueReleaseBaseline();
+		TestRenderGraphCrossQueueReleaseFollowsLastSourceRead();
+		TestRenderGraphRejectsConcurrentInternalBuffers();
 		TestRenderGraphDeadScratchBaseline();
 		TestNeverCullPassWithoutExternalUsageIsScheduled();
 		TestCullKeepsExternalUsageDependencies();

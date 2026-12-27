@@ -24,6 +24,12 @@ namespace
         return (static_cast<uint64_t>(inBefore) << 32u) | static_cast<uint64_t>(inAfter);
     }
 
+    auto _GetQueueFamily(RenderGraph::QueueType inQueue) -> uint32_t
+    {
+        return MyDevice::GetInstance().GetQueueFamilyIndexOfType(inQueue == RenderGraph::QueueType::GRAPHICS
+            ? QueueFamilyType::GRAPHICS : QueueFamilyType::COMPUTE);
+    }
+
     auto _MakeImageViewInfo(const RenderGraph::ImageSubresourceRange& inRange)->ImageViewInfo
     {
         ImageViewInfo viewInfo;
@@ -777,25 +783,6 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 		return edgeIndex;
 	};
 
-	auto funcGetQueueWaitStage = [&](const RenderGraph::QueueSyncPlan& inPlan,
-		const std::vector<RenderGraph::BarrierPlan>& inPrologueBarriers) -> VkPipelineStageFlags2
-	{
-		VkPipelineStageFlags2 waitStage = 0;
-		for (const RenderGraph::BarrierPlan& barrier : inPrologueBarriers)
-		{
-			if (barrier.before == inPlan.before && barrier.after == inPlan.after)
-			{
-				waitStage |= barrier.extraDstStage;
-				waitStage |= barrier.resourceType == RenderGraph::ResourceType::IMAGE
-					? m_buildResult.GetImageAccessState(barrier.after, barrier.image, barrier.subresourceRange).stage
-					: m_buildResult.GetBufferAccessState(barrier.after, barrier.buffer).stage;
-			}
-		}
-
-		// Explicit ordering edges without a resource barrier cover the entire submission.
-		return waitStage == 0 ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : waitStage;
-	};
-
 	auto funcAppendQueueSignals = [&](const RenderGraph::SubmitBatch::PassGroupPlan& inGroup, uint32_t inSubmitIndex, std::vector<uint32_t>& inoutSignals)
 	{
 		for (const RenderGraph::QueueSyncPlan& plan : inGroup.queueSignalPlans)
@@ -815,16 +802,25 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 		for (const RenderGraph::QueueSyncPlan& plan : inGroup.queueWaitPlans)
 		{
 			const uint32_t edgeIndex = funcGetQueueSyncEdgeIndex(plan);
-			const VkPipelineStageFlags2 waitStage = funcGetQueueWaitStage(plan, inGroup.prologueBarriers);
 			CompiledQueueSyncEdge& edge = m_compiledPlan.queueSyncEdges[edgeIndex];
 			CHECK_TRUE(edge.dstSubmit == INVALID_INDEX || edge.dstSubmit == inSubmitIndex, "Render graph queue sync destination submit is inconsistent!");
 			edge.dstSubmit = inSubmitIndex;
 			edge.srcQueue = plan.srcQueue;
 			edge.dstQueue = plan.dstQueue;
-			edge.waitStage |= waitStage;
+			// Legacy queue-family acquire operations execute outside the named stages.
+			edge.waitStage = (plan.waitStage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) != 0 ||
+				_GetQueueFamily(plan.srcQueue) != _GetQueueFamily(plan.dstQueue)
+				? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : plan.waitStage;
 
 			inoutWaits.push_back(edgeIndex);
 		}
+	};
+	auto funcAppendGroupBarriers = [&](const RenderGraph::SubmitBatch::PassGroupPlan& inGroup, CompiledPassGroup& inoutGroup)
+	{
+		funcAppendIfValid(inoutGroup.prologueCommands, _CreateBarrierCommand(inGroup.prologueBarriers, BarrierCommandMode::QUEUE_ACQUIRE));
+		funcAppendIfValid(inoutGroup.prologueCommands, _CreateBarrierCommand(inGroup.prologueBarriers));
+		funcAppendIfValid(inoutGroup.epilogueCommands, _CreateBarrierCommand(inGroup.epilogueBarriers));
+		funcAppendIfValid(inoutGroup.queueReleaseCommands, _CreateBarrierCommand(inGroup.queueReleaseBarriers, BarrierCommandMode::QUEUE_RELEASE));
 	};
 
 	for (uint32_t submitIndex = 0; submitIndex < m_buildResult.GetSubmitBatchCount(); ++submitIndex)
@@ -845,9 +841,7 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 				compiledGroup.managedRenderPass = m_graphicsBatchToManagedRenderPass[submitIndex][groupIndex];
 			}
 
-			funcAppendIfValid(compiledGroup.prologueCommands, _CreateBarrierCommand(group.prologueBarriers, BarrierCommandMode::QUEUE_ACQUIRE));
-			funcAppendIfValid(compiledGroup.epilogueCommands, _CreateBarrierCommand(group.epilogueBarriers));
-			funcAppendIfValid(compiledGroup.queueReleaseCommands, _CreateBarrierCommand(group.queueReleaseBarriers, BarrierCommandMode::QUEUE_RELEASE));
+			funcAppendGroupBarriers(group, compiledGroup);
 			funcAppendQueueSignals(group, submitIndex, compiledSubmit.graphicsSignalSyncs);
 			funcAppendQueueWaits(group, submitIndex, compiledSubmit.graphicsWaitSyncs);
 		}
@@ -858,9 +852,7 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 			CompiledPassGroup& compiledGroup = compiledSubmit.computeGroups[groupIndex];
 			compiledGroup.passes = group.passes;
 
-			funcAppendIfValid(compiledGroup.prologueCommands, _CreateBarrierCommand(group.prologueBarriers, BarrierCommandMode::QUEUE_ACQUIRE));
-			funcAppendIfValid(compiledGroup.epilogueCommands, _CreateBarrierCommand(group.epilogueBarriers));
-			funcAppendIfValid(compiledGroup.queueReleaseCommands, _CreateBarrierCommand(group.queueReleaseBarriers, BarrierCommandMode::QUEUE_RELEASE));
+			funcAppendGroupBarriers(group, compiledGroup);
 			funcAppendQueueSignals(group, submitIndex, compiledSubmit.computeSignalSyncs);
 			funcAppendQueueWaits(group, submitIndex, compiledSubmit.computeWaitSyncs);
 		}
@@ -1011,41 +1003,6 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 		return nullptr;
 	}
 
-	auto funcGetQueueFamily = [](RenderGraph::QueueType inQueue) -> uint32_t
-	{
-		return MyDevice::GetInstance().GetQueueFamilyIndexOfType(inQueue == RenderGraph::QueueType::GRAPHICS
-			? QueueFamilyType::GRAPHICS : QueueFamilyType::COMPUTE);
-	};
-
-	// RG-3 will derive image ownership from physical cell accesses, separate from hazard fan-out.
-	auto funcUsesQueueOwnershipTransfer = [&](const RenderGraph::BarrierPlan& inPlan, uint32_t& outSrcFamily, uint32_t& outDstFamily)->bool
-	{
-		outSrcFamily = VK_QUEUE_FAMILY_IGNORED;
-		outDstFamily = VK_QUEUE_FAMILY_IGNORED;
-		if (inMode == BarrierCommandMode::NORMAL || inPlan.external || inPlan.before == INVALID_INDEX || inPlan.after == INVALID_INDEX)
-		{
-			return false;
-		}
-
-		const RenderGraph::QueueType srcQueue = m_buildResult.GetPass(inPlan.before).queue;
-		const RenderGraph::QueueType dstQueue = m_buildResult.GetPass(inPlan.after).queue;
-		if (srcQueue == dstQueue)
-		{
-			return false;
-		}
-
-		const uint32_t srcFamily = funcGetQueueFamily(srcQueue);
-		const uint32_t dstFamily = funcGetQueueFamily(dstQueue);
-		if (srcFamily == dstFamily)
-		{
-			return false;
-		}
-
-		outSrcFamily = srcFamily;
-		outDstFamily = dstFamily;
-		return true;
-	};
-
 	PipelineBarrierCommand::Parameters parameters;
 	std::vector<VulkanDetail::ResourceReference> resourceReferences;
 	using ImageBarrierKey = std::tuple<RenderGraph::ImageIndex, uint32_t, uint32_t>;
@@ -1053,9 +1010,27 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 
 	for (const RenderGraph::BarrierPlan& plan : inBarrierPlans)
 	{
-		uint32_t srcFamily;
-		uint32_t dstFamily;
-		const bool ownershipTransfer = funcUsesQueueOwnershipTransfer(plan, srcFamily, dstFamily);
+		const bool handoff = !plan.external && plan.before != INVALID_INDEX && plan.after != INVALID_INDEX &&
+			m_buildResult.GetPass(plan.before).queue != m_buildResult.GetPass(plan.after).queue;
+		if (handoff != (inMode != BarrierCommandMode::NORMAL))
+		{
+			continue;
+		}
+		uint32_t srcFamily = VK_QUEUE_FAMILY_IGNORED;
+		uint32_t dstFamily = VK_QUEUE_FAMILY_IGNORED;
+		if (handoff)
+		{
+			// Both native internal resource paths use exclusive sharing. External
+			// resources, including concurrent images, keep caller-managed ownership.
+			const uint32_t beforeFamily = _GetQueueFamily(m_buildResult.GetPass(plan.before).queue);
+			const uint32_t afterFamily = _GetQueueFamily(m_buildResult.GetPass(plan.after).queue);
+			if (beforeFamily != afterFamily)
+			{
+				srcFamily = beforeFamily;
+				dstFamily = afterFamily;
+			}
+		}
+		const bool ownershipTransfer = srcFamily != VK_QUEUE_FAMILY_IGNORED;
 		if (inMode == BarrierCommandMode::QUEUE_RELEASE && !ownershipTransfer)
 		{
 			continue;
@@ -1085,10 +1060,23 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 
 		if (ownershipTransfer && inMode == BarrierCommandMode::QUEUE_RELEASE)
 		{
+			masks.dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 			masks.dstAccessMask = 0;
 		}
 		else if (ownershipTransfer && inMode == BarrierCommandMode::QUEUE_ACQUIRE)
 		{
+			masks.srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			masks.srcAccessMask = 0;
+		}
+		else if (handoff)
+		{
+			// The semaphore orders accesses. Any image layout transition still needs
+			// a local source stage in the semaphore wait's destination scope.
+			if (plan.resourceType == RenderGraph::ResourceType::BUFFER || masks.oldLayout == masks.newLayout)
+			{
+				continue;
+			}
+			masks.srcStageMask = masks.dstStageMask;
 			masks.srcAccessMask = 0;
 		}
 		parameters.srcStageMask |= masks.srcStageMask;

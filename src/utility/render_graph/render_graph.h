@@ -162,6 +162,7 @@ private:
 		PassIndex after = INVALID_INDEX;
 		QueueType srcQueue = QueueType::GRAPHICS;
 		QueueType dstQueue = QueueType::GRAPHICS;
+		VkPipelineStageFlags2 waitStage = 0;
 	};
 
 	struct SubmitBoundary
@@ -352,12 +353,16 @@ private:
 		struct BufferUsageRef
 		{
 			PassIndex pass = INVALID_INDEX;
+			VkPipelineStageFlags2 stage = 0;
+			VkAccessFlags2 access = 0;
 			bool reads = false;
 			bool writes = false;
 
 			BufferUsageRef() = default;
 			BufferUsageRef(PassIndex inPass, const BufferUsage& inUsage)
 				: pass(inPass),
+				stage(inUsage.stage),
+				access(inUsage.access),
 				reads(inUsage.reads),
 				writes(inUsage.writes)
 			{
@@ -375,7 +380,6 @@ private:
 		};
 
 		std::vector<PassRecord> passes;
-		std::vector<QueueSyncPlan> queueSyncPlans;
 		std::vector<ImageRecord> images;
 		std::vector<BufferRecord> buffers;
 		std::vector<ImageInfo> imageInfos;
@@ -662,9 +666,9 @@ private:
 	void _InvalidateBuild();
 	auto _CreateBuildContext() const->BuildContext;
 	void _LinkPasses(BuildContext& inContext) const;
-	void _ResolveDependency(BuildContext& inContext) const;
 	void _CullPasses(BuildContext& inContext) const;
 	void _BuildScheduleAndBatches(BuildContext& inContext, BuildResult& inoutResult) const;
+	auto _OrderCrossQueueAccesses(BuildContext& inoutContext, const BuildResult& inSchedule) const -> bool;
 	void _BuildResourceAliases(BuildContext& inoutContext, const BuildResult& inResult) const;
 	void _MaterializeResourceAliases(BuildContext& inoutContext) const;
 	void _BuildScheduledResourceBarriers(BuildContext& inContext, BuildResult& inoutResult) const;

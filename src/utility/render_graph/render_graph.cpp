@@ -773,6 +773,11 @@ void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
 	std::unordered_set<uint64_t> edgeSet;
 	inoutContext.images.assign(inoutContext.imageInfos.size(), {});
 	inoutContext.buffers.assign(inoutContext.bufferInfos.size(), {});
+	for (const BufferInfo& buffer : inoutContext.bufferInfos)
+	{
+		CHECK_TRUE(buffer.m_external || buffer.m_sharingMode == VK_SHARING_MODE_EXCLUSIVE,
+			"Internal render graph buffers require exclusive sharing mode!");
+	}
 	for (PassRecord& pass : inoutContext.passes)
 	{
 		pass.adjacency.clear();
@@ -813,8 +818,6 @@ void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
 
 		inoutContext.passes[inBefore].adjacency.push_back(inAfter);
 	};
-
-	inoutContext.queueSyncPlans.clear();
 
 	for (PassIndex passIndex = 0; passIndex < inoutContext.passes.size(); ++passIndex)
 	{
@@ -988,31 +991,6 @@ void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
 	}
 }
 
-void RenderGraph::_ResolveDependency(BuildContext& inContext) const
-{
-	inContext.queueSyncPlans.clear();
-
-	for (PassIndex beforeIndex = 0; beforeIndex < inContext.passes.size(); ++beforeIndex)
-	{
-		const PassRecord& before = inContext.passes[beforeIndex];
-		for (PassIndex afterIndex : before.adjacency)
-		{
-			const PassRecord& after = inContext.passes[afterIndex];
-			if (before.queue == after.queue)
-			{
-				continue;
-			}
-
-			QueueSyncPlan plan;
-			plan.before = beforeIndex;
-			plan.after = afterIndex;
-		plan.srcQueue = before.queue;
-		plan.dstQueue = after.queue;
-		inContext.queueSyncPlans.push_back(plan);
-		}
-	}
-}
-
 void RenderGraph::_CullPasses(BuildContext& inContext) const
 {
 	for (PassRecord& pass : inContext.passes)
@@ -1105,7 +1083,6 @@ void RenderGraph::_CullPasses(BuildContext& inContext) const
 				}),
 			pass.adjacency.end());
 	}
-	inContext.queueSyncPlans.clear();
 	for (BuildContext::ImageRecord& image : inContext.images)
 	{
 		auto& refs = image.usages;
@@ -1765,6 +1742,93 @@ void RenderGraph::_BuildScheduleAndBatches(BuildContext& inContext, BuildResult&
 	}
 }
 
+auto RenderGraph::_OrderCrossQueueAccesses(BuildContext& inoutContext, const BuildResult& inSchedule) const -> bool
+{
+	std::vector<uint32_t> passOrder(inoutContext.passes.size(), INVALID_INDEX);
+	uint32_t nextOrder = 0;
+	for (const SubmitBatch& batch : inSchedule.submitBatches)
+	{
+		batch.ForEachGroup([&](const SubmitBatch::PassGroupPlan& group)
+		{
+			for (PassIndex pass : group.passes)
+			{
+				passOrder[pass] = nextOrder++;
+			}
+		});
+	}
+
+	bool addedDependencies = false;
+	std::vector<PassIndex> uses;
+	auto funcOrderUses = [&]()
+	{
+		if (uses.empty())
+		{
+			return;
+		}
+		const QueueType firstQueue = inoutContext.passes[uses.front()].queue;
+		if (std::none_of(uses.begin(), uses.end(), [&](PassIndex pass) -> bool
+		{
+			return inoutContext.passes[pass].queue != firstQueue;
+		}))
+		{
+			return;
+		}
+
+		// Keep the preliminary order for this resource, including which uses bracket
+		// a handoff. All added edges point forward in the existing topological order.
+		std::sort(uses.begin(), uses.end(), [&](PassIndex lhs, PassIndex rhs) -> bool
+		{
+			return passOrder[lhs] < passOrder[rhs];
+		});
+		uses.erase(std::unique(uses.begin(), uses.end()), uses.end());
+		for (size_t index = 1; index < uses.size(); ++index)
+		{
+			auto& successors = inoutContext.passes[uses[index - 1]].adjacency;
+			if (std::find(successors.begin(), successors.end(), uses[index]) == successors.end())
+			{
+				successors.push_back(uses[index]);
+				addedDependencies = true;
+			}
+		}
+	};
+
+	for (const BuildContext::BufferRecord& buffer : inoutContext.buffers)
+	{
+		uses.clear();
+		for (const auto& ref : buffer.usages)
+		{
+			uses.push_back(ref.pass);
+		}
+		funcOrderUses();
+	}
+	for (ImageIndex image = 0; image < inoutContext.images.size(); ++image)
+	{
+		const auto& refs = inoutContext.images[image].usages;
+		if (refs.empty() || std::none_of(refs.begin(), refs.end(), [&](const auto& ref) -> bool
+		{
+			return inoutContext.passes[ref.pass].queue != inoutContext.passes[refs.front().pass].queue;
+		}))
+		{
+			continue;
+		}
+		_ForEachImageSubresource(inoutContext.imageInfos[image].GetWholeSubresourceRange(),
+			[&](uint32_t mip, uint32_t layer)
+		{
+			uses.clear();
+			const ImageSubresourceRange cell(mip, layer);
+			for (const auto& ref : refs)
+			{
+				if (ref.subresourceRange.Overlap(cell))
+				{
+					uses.push_back(ref.pass);
+				}
+			}
+			funcOrderUses();
+		});
+	}
+	return addedDependencies;
+}
+
 void RenderGraph::_BuildResourceAliases(BuildContext& inoutContext, const BuildResult& inResult) const
 {
 	struct ResourceLifetime
@@ -2070,384 +2134,299 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 	{
 		SubmitBatch::PassGroupPlan* group = nullptr;
 		uint32_t passOrder = INVALID_INDEX;
+		uint32_t submitIndex = INVALID_INDEX;
 	};
 
-	struct ScheduledImageAccess
+	struct ScheduledAccess
 	{
 		PassIndex pass;
 		AccessState state;
 	};
 
-	struct BufferState
-	{
-		std::optional<BuildContext::BufferUsageRef> lastWriter;
-		std::vector<BuildContext::BufferUsageRef> pendingReaders;
-	};
-
-	struct BufferLogicalInfo
-	{
-		std::optional<BuildContext::BufferUsageRef> firstWriter;
-		PassIndex firstUse = INVALID_INDEX;
-		PassIndex lastUse = INVALID_INDEX;
-	};
-
 	std::vector<GroupRef> passToGroup(inContext.passes.size());
 	uint32_t passOrder = 0;
-
-	for (SubmitBatch& submitBatch : inoutResult.submitBatches)
+	for (uint32_t submitIndex = 0; submitIndex < inoutResult.submitBatches.size(); ++submitIndex)
 	{
-		submitBatch.ForEachGroup([&](SubmitBatch::PassGroupPlan& group)
+		inoutResult.submitBatches[submitIndex].ForEachGroup([&](SubmitBatch::PassGroupPlan& group)
 		{
-			group.prologueBarriers.clear();
-			group.epilogueBarriers.clear();
-			group.queueReleaseBarriers.clear();
-			group.subpassDependencies.clear();
-			group.queueSignalPlans.clear();
-			group.queueWaitPlans.clear();
-			for (PassIndex passIndex : group.passes)
+			for (PassIndex pass : group.passes)
 			{
-				CHECK_TRUE(passIndex < passToGroup.size(), "Invalid render graph pass index in group!");
-				CHECK_TRUE(passToGroup[passIndex].group == nullptr, "Render graph pass is scheduled more than once!");
-				passToGroup[passIndex].group = &group;
-				passToGroup[passIndex].passOrder = passOrder++;
+				CHECK_TRUE(passToGroup[pass].group == nullptr, "Render graph pass is scheduled more than once!");
+				passToGroup[pass] = { &group, passOrder++, submitIndex };
 			}
 		});
 	}
 
-	for (PassIndex passIndex = 0; passIndex < passToGroup.size(); ++passIndex)
+	std::unordered_map<uint64_t, size_t> queueSyncIndices;
+	std::vector<QueueSyncPlan> queueSyncPlans;
+	auto funcAddQueueSync = [&](PassIndex inBefore, PassIndex inAfter, VkPipelineStageFlags2 inWaitStage)
 	{
-		if (passIndex >= inContext.passes.size() || !inContext.passes[passIndex].active)
+		const GroupRef& source = passToGroup[inBefore];
+		const GroupRef& destination = passToGroup[inAfter];
+		CHECK_TRUE(source.group != nullptr && destination.group != nullptr &&
+			source.group->queue != destination.group->queue && source.submitIndex < destination.submitIndex,
+			"Render graph queue sync requires distinct queues and ordered submits!");
+
+		const auto [position, inserted] =
+			queueSyncIndices.try_emplace(_MakeEdgeKey(inBefore, inAfter), queueSyncPlans.size());
+		if (inserted)
 		{
-			continue;
+			queueSyncPlans.push_back({ inBefore, inAfter, source.group->queue, destination.group->queue, inWaitStage });
 		}
-
-		CHECK_TRUE(passToGroup[passIndex].group != nullptr, "Render graph pass is not scheduled!");
-	}
-
-	auto funcEmitBarrier = [&](const BarrierPlan& inPlan)
-	{
-		CHECK_TRUE(inPlan.after < passToGroup.size(), "Render graph barrier target pass is invalid!");
-		SubmitBatch::PassGroupPlan* targetGroup = passToGroup[inPlan.after].group;
-		CHECK_TRUE(targetGroup != nullptr, "Render graph barrier target pass is not scheduled!");
-
-		const bool isSubpassDependency =
-			targetGroup->managedRenderPass &&
-			inPlan.before < passToGroup.size() &&
-			passToGroup[inPlan.before].group == targetGroup;
-		if (isSubpassDependency)
+		else
 		{
-			targetGroup->subpassDependencies.push_back(inPlan);
-			return;
+			queueSyncPlans[position->second].waitStage |= inWaitStage;
 		}
-
-		const bool needsQueueSync =
-			inPlan.before < inContext.passes.size() &&
-			inPlan.after < inContext.passes.size() &&
-			inContext.passes[inPlan.before].queue != inContext.passes[inPlan.after].queue;
-		if (needsQueueSync)
-		{
-			CHECK_TRUE(inPlan.before < passToGroup.size(), "Render graph queue release barrier source pass is invalid!");
-			SubmitBatch::PassGroupPlan* sourceGroup = passToGroup[inPlan.before].group;
-			CHECK_TRUE(sourceGroup != nullptr, "Render graph queue release barrier source pass is not scheduled!");
-			sourceGroup->queueReleaseBarriers.push_back(inPlan);
-		}
-
-		targetGroup->prologueBarriers.push_back(inPlan);
 	};
 
-	auto funcEmitBufferBarrier = [&](BufferIndex inBufferIndex, const BuildContext::BufferUsageRef& inBefore, const BuildContext::BufferUsageRef& inAfter)
+	auto funcEmitLocalBarrier = [&](const BarrierPlan& inPlan)
 	{
-		BarrierPlan plan;
-		plan.resourceType = ResourceType::BUFFER;
-		plan.buffer = inBufferIndex;
-		plan.before = inBefore.pass;
-		plan.after = inAfter.pass;
-		funcEmitBarrier(plan);
+		SubmitBatch::PassGroupPlan& targetGroup = *passToGroup[inPlan.after].group;
+		if (targetGroup.managedRenderPass && inPlan.before != INVALID_INDEX &&
+			passToGroup[inPlan.before].group == &targetGroup)
+		{
+			targetGroup.subpassDependencies.push_back(inPlan);
+		}
+		else
+		{
+			targetGroup.prologueBarriers.push_back(inPlan);
+		}
 	};
 
-	std::vector<BufferLogicalInfo> bufferLogicalInfos(inContext.bufferInfos.size());
-
-	std::vector<ScheduledImageAccess> imageAccesses;
-	std::vector<PassIndex> sources;
-	for (ImageIndex imageIndex = 0; imageIndex < inContext.imageInfos.size(); ++imageIndex)
+	auto funcQueue = [&](PassIndex pass) -> QueueType
 	{
-		const ImageSubresourceRange imageRange = inContext.imageInfos[imageIndex].GetWholeSubresourceRange();
-		const bool external = inContext.imageInfos[imageIndex].m_external;
-		auto& usages = inContext.images[imageIndex].usages;
-		std::sort(usages.begin(), usages.end(), [&](const auto& inLeft, const auto& inRight) -> bool
+		return inContext.passes[pass].queue;
+	};
+	auto funcSortUses = [&](auto& inoutUses)
+	{
+		std::sort(inoutUses.begin(), inoutUses.end(), [&](const auto& inLeft, const auto& inRight) -> bool
 		{
 			return passToGroup[inLeft.pass].passOrder < passToGroup[inRight.pass].passOrder;
 		});
-		for (const auto& usage : usages)
+		for (const auto& usage : inoutUses)
 		{
-			CHECK_TRUE(passToGroup[usage.pass].group != nullptr, "Render graph image usage pass is not scheduled!");
+			CHECK_TRUE(passToGroup[usage.pass].group != nullptr, "Render graph resource usage pass is not scheduled!");
 			_ToStageFlags(usage.stage);
-		}
-
-		_ForEachImageSubresource(imageRange, [&](uint32_t inMipLevel, uint32_t inArrayLayer)
-		{
-			const ImageSubresourceRange cell(inMipLevel, inArrayLayer);
-			imageAccesses.clear();
-
-			for (const auto& usage : usages)
-			{
-				if (!usage.subresourceRange.Overlap(cell))
-				{
-					continue;
-				}
-				if (imageAccesses.empty() || imageAccesses.back().pass != usage.pass)
-				{
-					AccessState state;
-					state.layout = usage.layout;
-					imageAccesses.push_back({usage.pass, state});
-				}
-
-				AccessState& state = imageAccesses.back().state;
-				CHECK_TRUE(state.layout == usage.layout, "Render graph image has multiple layouts in the same pass!");
-				state.stage |= usage.stage;
-				state.access |= usage.access;
-				state.writes |= usage.writes;
-			}
-
-			BarrierPlan cellPlan;
-			cellPlan.image = imageIndex;
-			cellPlan.subresourceRange = cell;
-			VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-			const ScheduledImageAccess* lastWriter = nullptr;
-			size_t firstReaderIndex = 0;
-
-			for (size_t index = 0; index < imageAccesses.size(); ++index)
-			{
-				const auto& [pass, state] = imageAccesses[index];
-				const bool entering = index == 0;
-				const bool changesLayout = layout != state.layout;
-				cellPlan.after = pass;
-
-				// The layout transition writes the cell. Its destination scope covers
-				// all same-queue readers that can observe that transition before a write.
-				auto funcCoverReaders = [&](BarrierPlan& inoutPlan)
-				{
-					if (state.writes)
-					{
-						return;
-					}
-					for (size_t next = index + 1; next < imageAccesses.size(); ++next)
-					{
-						const auto& [readerPass, readerState] = imageAccesses[next];
-						if (readerState.writes || readerState.layout != state.layout ||
-							inContext.passes[readerPass].queue != inContext.passes[pass].queue)
-						{
-							break;
-						}
-						inoutPlan.extraDstStage |= readerState.stage;
-						inoutPlan.extraDstAccess |= readerState.access;
-					}
-				};
-
-				if (entering)
-				{
-					CHECK_TRUE(external || state.writes, "Internal render graph image cannot be read before it is written!");
-					// Initialize every attachment cell explicitly so an attachment view
-					// can use one initial layout even when only some cells had earlier uses.
-					BarrierPlan plan = cellPlan;
-					plan.external = external;
-					funcCoverReaders(plan);
-					funcEmitBarrier(plan);
-				}
-				else
-				{
-					sources.clear();
-					if (lastWriter != nullptr)
-					{
-						sources.push_back(lastWriter->pass);
-					}
-					if (state.writes || changesLayout)
-					{
-						for (size_t reader = firstReaderIndex; reader < index; ++reader)
-						{
-							sources.push_back(imageAccesses[reader].pass);
-						}
-					}
-
-					if (changesLayout)
-					{
-						const PassIndex previousUse = imageAccesses[index - 1].pass;
-						const auto source = std::find(sources.begin(), sources.end(), previousUse);
-						CHECK_TRUE(source != sources.end(), "Render graph layout transition source is missing!");
-						std::iter_swap(sources.begin(), source);
-					}
-					bool transition = changesLayout;
-					for (PassIndex source : sources)
-					{
-						BarrierPlan plan = cellPlan;
-						plan.before = source;
-						plan.oldLayout = transition ? layout : state.layout;
-						if (transition)
-						{
-							funcCoverReaders(plan);
-						}
-						funcEmitBarrier(plan);
-						transition = false;
-					}
-				}
-
-				layout = state.layout;
-				if (state.writes)
-				{
-					lastWriter = &imageAccesses[index];
-					firstReaderIndex = index + 1;
-				}
-			}
-
-			if (external && !imageAccesses.empty())
-			{
-				const PassIndex lastUse = imageAccesses.back().pass;
-				BarrierPlan plan = cellPlan;
-				plan.before = lastUse;
-				plan.after = INVALID_INDEX;
-				plan.external = true;
-				if (lastWriter != nullptr)
-				{
-					plan.extraSrcStage = lastWriter->state.stage;
-					plan.extraSrcAccess = lastWriter->state.access;
-				}
-				for (size_t reader = firstReaderIndex; reader < imageAccesses.size(); ++reader)
-				{
-					plan.extraSrcStage |= imageAccesses[reader].state.stage;
-				}
-				passToGroup[lastUse].group->epilogueBarriers.push_back(plan);
-			}
-		});
-	}
-
-	for (BufferIndex bufferIndex = 0; bufferIndex < inContext.buffers.size(); ++bufferIndex)
-	{
-		BufferLogicalInfo& info = bufferLogicalInfos[bufferIndex];
-		uint32_t firstOrder = INVALID_INDEX;
-		uint32_t lastOrder = 0;
-		uint32_t firstWriterOrder = INVALID_INDEX;
-		for (const BuildContext::BufferUsageRef& ref : inContext.buffers[bufferIndex].usages)
-		{
-			const uint32_t order = passToGroup[ref.pass].passOrder;
-			CHECK_TRUE(order != INVALID_INDEX, "Render graph buffer usage pass is not scheduled!");
-			if (order < firstOrder)
-			{
-				info.firstUse = ref.pass;
-				firstOrder = order;
-			}
-			if (order >= lastOrder)
-			{
-				info.lastUse = ref.pass;
-				lastOrder = order;
-			}
-			if (ref.writes && order < firstWriterOrder)
-			{
-				info.firstWriter = ref;
-				firstWriterOrder = order;
-			}
-		}
-	}
-
-	std::vector<BufferState> bufferStates(inContext.bufferInfos.size());
-
-	auto funcVisitPass = [&](PassIndex inPassIndex)
-	{
-		const PassRecord& pass = inContext.passes[inPassIndex];
-
-		for (const BufferUsage& usage : pass.bufferUsages)
-		{
-			_ToStageFlags(usage.stage);
-			const BufferIndex bufferIndex = usage.bufferIndex;
-			CHECK_TRUE(bufferIndex < bufferStates.size(), "Invalid render graph buffer index!");
-			BufferState& state = bufferStates[bufferIndex];
-			const BufferLogicalInfo& info = bufferLogicalInfos[bufferIndex];
-			const BuildContext::BufferUsageRef ref{ inPassIndex, usage };
-			const bool hasExternalInitialState = inContext.bufferInfos[bufferIndex].m_external;
-
-			if (ref.pass == info.firstUse && hasExternalInitialState)
-			{
-				BarrierPlan plan;
-				plan.resourceType = ResourceType::BUFFER;
-				plan.buffer = bufferIndex;
-				plan.after = ref.pass;
-				plan.external = true;
-				passToGroup[ref.pass].group->prologueBarriers.push_back(plan);
-			}
-
-			if (ref.reads)
-			{
-				if (state.lastWriter.has_value() && state.lastWriter->pass != ref.pass)
-				{
-					funcEmitBufferBarrier(bufferIndex, state.lastWriter.value(), ref);
-				}
-				else if (!hasExternalInitialState && info.firstWriter.has_value() && info.firstWriter->pass != ref.pass)
-				{
-					funcEmitBufferBarrier(bufferIndex, info.firstWriter.value(), ref);
-				}
-				else if (hasExternalInitialState)
-				{
-					state.pendingReaders.push_back(ref);
-				}
-			}
-
-			if (ref.writes)
-			{
-				if (state.lastWriter.has_value() && !ref.reads && state.lastWriter->pass != ref.pass)
-				{
-					funcEmitBufferBarrier(bufferIndex, state.lastWriter.value(), ref);
-				}
-
-				for (const BuildContext::BufferUsageRef& reader : state.pendingReaders)
-				{
-					if (reader.pass != ref.pass)
-					{
-						funcEmitBufferBarrier(bufferIndex, reader, ref);
-					}
-				}
-
-				state.pendingReaders.clear();
-				state.lastWriter = ref;
-			}
-			else if (ref.reads && state.lastWriter.has_value())
-			{
-				state.pendingReaders.push_back(ref);
-			}
-
-			if (ref.pass == info.lastUse && inContext.bufferInfos[bufferIndex].m_external)
-			{
-				BarrierPlan plan;
-				plan.resourceType = ResourceType::BUFFER;
-				plan.buffer = bufferIndex;
-				plan.before = ref.pass;
-				plan.external = true;
-				passToGroup[ref.pass].group->epilogueBarriers.push_back(plan);
-			}
 		}
 	};
 
-	for (SubmitBatch& submitBatch : inoutResult.submitBatches)
+	std::vector<ScheduledAccess> accesses;
+	auto funcAddAccess = [&](const auto& inUsage, VkImageLayout inLayout)
 	{
-		submitBatch.ForEachGroup([&](SubmitBatch::PassGroupPlan& group)
+		if (accesses.empty() || accesses.back().pass != inUsage.pass)
 		{
-			for (PassIndex passIndex : group.passes)
+			AccessState state;
+			state.layout = inLayout;
+			accesses.push_back({ inUsage.pass, state });
+		}
+
+		AccessState& state = accesses.back().state;
+		CHECK_TRUE(state.layout == inLayout, "Render graph image has multiple layouts in the same pass!");
+		state.stage |= inUsage.stage;
+		state.access |= inUsage.access;
+		state.writes |= inUsage.writes;
+	};
+
+	std::vector<PassIndex> sources;
+	auto funcBuildBarriers = [&](const BarrierPlan& inResource, bool inExternal)
+	{
+		if (accesses.empty())
+		{
+			return;
+		}
+		const bool image = inResource.resourceType == ResourceType::IMAGE;
+		CHECK_TRUE(!image || inExternal || accesses.front().state.writes,
+			"Internal render graph image cannot be read before it is written!");
+
+		std::optional<size_t> lastWriter;
+		size_t firstReaderIndex = 0;
+		VkPipelineStageFlags2 queueStage = 0;
+		VkAccessFlags2 queueAccess = 0;
+
+		for (size_t index = 0; index < accesses.size(); ++index)
+		{
+			const auto& [pass, state] = accesses[index];
+			const QueueType queue = funcQueue(pass);
+			const ScheduledAccess* previous = index == 0 ? nullptr : &accesses[index - 1];
+			const bool changesQueue = previous != nullptr && funcQueue(previous->pass) != queue;
+			const bool changesLayout = previous != nullptr && previous->state.layout != state.layout;
+			BarrierPlan plan = inResource;
+			plan.after = pass;
+
+			auto funcCoverReaders = [&](BarrierPlan& inoutPlan, bool inHandoff)
 			{
-				funcVisitPass(passIndex);
+				if (state.writes)
+				{
+					return;
+				}
+				for (size_t next = index + 1; next < accesses.size(); ++next)
+				{
+					const auto& [readerPass, readerState] = accesses[next];
+					if (funcQueue(readerPass) != queue ||
+						(!inHandoff && (readerState.writes || readerState.layout != state.layout)))
+					{
+						break;
+					}
+					inoutPlan.extraDstStage |= readerState.stage;
+					inoutPlan.extraDstAccess |= readerState.access;
+					if (readerState.writes)
+					{
+						break;
+					}
+				}
+			};
+
+			if (previous == nullptr)
+			{
+				if (image || inExternal)
+				{
+					plan.external = inExternal;
+					if (image)
+					{
+						funcCoverReaders(plan, false);
+					}
+					funcEmitLocalBarrier(plan);
+				}
 			}
+			else if (changesQueue)
+			{
+				CHECK_TRUE(!inExternal && accesses.front().state.writes,
+					"A cross-queue internal render graph resource must start with a write!");
+				plan.before = previous->pass;
+				plan.oldLayout = previous->state.layout;
+				plan.extraSrcStage = queueStage;
+				plan.extraSrcAccess = queueAccess;
+				plan.extraDstAccess = state.access;
+				// The new owner must see incoming writes through its initial readers and
+				// its next write, including a storage read-modify-write or attachment load.
+				funcCoverReaders(plan, true);
+				funcAddQueueSync(plan.before, plan.after, state.stage | plan.extraDstStage);
+				passToGroup[plan.before].group->queueReleaseBarriers.push_back(plan);
+				passToGroup[plan.after].group->prologueBarriers.push_back(plan);
+
+				lastWriter.reset();
+				firstReaderIndex = index;
+				queueStage = 0;
+				queueAccess = 0;
+			}
+			else
+			{
+				sources.clear();
+				if (lastWriter.has_value())
+				{
+					sources.push_back(accesses[*lastWriter].pass);
+				}
+				if (state.writes || changesLayout)
+				{
+					for (size_t reader = firstReaderIndex; reader < index; ++reader)
+					{
+						sources.push_back(accesses[reader].pass);
+					}
+				}
+
+				bool transition = changesLayout;
+				if (transition)
+				{
+					const auto source = std::find(sources.begin(), sources.end(), previous->pass);
+					CHECK_TRUE(source != sources.end(), "Render graph layout transition source is missing!");
+					std::iter_swap(sources.begin(), source);
+				}
+				for (PassIndex source : sources)
+				{
+					BarrierPlan hazard = plan;
+					hazard.before = source;
+					if (image)
+					{
+						hazard.oldLayout = transition ? previous->state.layout : state.layout;
+					}
+					if (transition)
+					{
+						funcCoverReaders(hazard, false);
+					}
+					funcEmitLocalBarrier(hazard);
+					transition = false;
+				}
+			}
+
+			queueStage |= state.stage;
+			queueAccess |= state.access;
+			if (state.writes)
+			{
+				lastWriter = index;
+				firstReaderIndex = index + 1;
+			}
+		}
+
+		if (inExternal)
+		{
+			BarrierPlan plan = inResource;
+			plan.before = accesses.back().pass;
+			plan.external = true;
+			if (image)
+			{
+				if (lastWriter.has_value())
+				{
+					plan.extraSrcStage = accesses[*lastWriter].state.stage;
+					plan.extraSrcAccess = accesses[*lastWriter].state.access;
+				}
+				for (size_t reader = firstReaderIndex; reader < accesses.size(); ++reader)
+				{
+					plan.extraSrcStage |= accesses[reader].state.stage;
+				}
+			}
+			passToGroup[plan.before].group->epilogueBarriers.push_back(plan);
+		}
+	};
+
+	for (ImageIndex image = 0; image < inContext.images.size(); ++image)
+	{
+		const ImageInfo& info = inContext.imageInfos[image];
+		auto& usages = inContext.images[image].usages;
+		funcSortUses(usages);
+		_ForEachImageSubresource(info.GetWholeSubresourceRange(), [&](uint32_t mip, uint32_t layer)
+		{
+			const ImageSubresourceRange cell(mip, layer);
+			accesses.clear();
+			for (const auto& usage : usages)
+			{
+				if (usage.subresourceRange.Overlap(cell))
+				{
+					funcAddAccess(usage, usage.layout);
+				}
+			}
+			BarrierPlan resource;
+			resource.image = image;
+			resource.subresourceRange = cell;
+			funcBuildBarriers(resource, info.m_external);
 		});
 	}
 
-	for (const QueueSyncPlan& plan : inContext.queueSyncPlans)
+	for (BufferIndex buffer = 0; buffer < inContext.buffers.size(); ++buffer)
 	{
-		CHECK_TRUE(plan.before < passToGroup.size(), "Render graph queue sync source pass is invalid!");
-		CHECK_TRUE(plan.after < passToGroup.size(), "Render graph queue sync target pass is invalid!");
-		SubmitBatch::PassGroupPlan* sourceGroup = passToGroup[plan.before].group;
-		SubmitBatch::PassGroupPlan* targetGroup = passToGroup[plan.after].group;
-		CHECK_TRUE(sourceGroup != nullptr, "Render graph queue sync source pass is not scheduled!");
-		CHECK_TRUE(targetGroup != nullptr, "Render graph queue sync target pass is not scheduled!");
-		CHECK_TRUE(sourceGroup != targetGroup, "Render graph queue sync cannot target the same pass group!");
+		auto& usages = inContext.buffers[buffer].usages;
+		funcSortUses(usages);
+		accesses.clear();
+		for (const auto& usage : usages)
+		{
+			funcAddAccess(usage, VK_IMAGE_LAYOUT_UNDEFINED);
+		}
+		BarrierPlan resource;
+		resource.resourceType = ResourceType::BUFFER;
+		resource.buffer = buffer;
+		funcBuildBarriers(resource, inContext.bufferInfos[buffer].m_external);
+	}
 
-		sourceGroup->queueSignalPlans.push_back(plan);
-		targetGroup->queueWaitPlans.push_back(plan);
+	for (const DependencyEdge& edge : inContext.extraDependencies)
+	{
+		if (inContext.passes[edge.after].active && funcQueue(edge.before) != funcQueue(edge.after))
+		{
+			funcAddQueueSync(edge.before, edge.after, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+		}
+	}
+	for (const QueueSyncPlan& plan : queueSyncPlans)
+	{
+		passToGroup[plan.before].group->queueSignalPlans.push_back(plan);
+		passToGroup[plan.after].group->queueWaitPlans.push_back(plan);
 	}
 }
 
@@ -2721,8 +2700,12 @@ auto RenderGraph::Build() -> const BuildResult&
 	BuildResult buildResult;
 	_LinkPasses(context);
 	_CullPasses(context);
-	_ResolveDependency(context);
 	_BuildScheduleAndBatches(context, buildResult);
+	if (_OrderCrossQueueAccesses(context, buildResult))
+	{
+		buildResult.submitBatches.clear();
+		_BuildScheduleAndBatches(context, buildResult);
+	}
 	_BuildResourceAliases(context, buildResult);
 	_MaterializeResourceAliases(context);
 	_BuildScheduledResourceBarriers(context, buildResult);

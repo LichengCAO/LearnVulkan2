@@ -9,7 +9,11 @@
 #include "my_vulkan/allocator/private/render_target_cache.h"
 #include "my_vulkan/resource/private/image_storage.h"
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
+#include "clas_buffer_test_fixture.h"
 #include "utility/render_graph/render_graph_instance.h"
+#include <mutex>
+#include <unordered_map>
+#include <variant>
 #endif
 
 #include <cstdlib>
@@ -71,6 +75,99 @@ struct ResourceSubmissionTestProbe
 
     inline static HookState* activeHooks = nullptr;
     inline static size_t renderPassPreparationCalls = 0;
+
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+    static constexpr uint32_t GRAPHICS_FAMILY = 3u;
+    static constexpr uint32_t COMPUTE_FAMILY = 7u;
+
+    struct GraphSubmissionTrace
+    {
+        using Command = std::variant<std::string_view, VkBufferMemoryBarrier, VkImageMemoryBarrier>;
+
+        struct Event
+        {
+            Command command;
+            VkPipelineStageFlags srcStage = 0;
+            VkPipelineStageFlags dstStage = 0;
+            size_t submit = 0;
+        };
+
+        struct Submit
+        {
+            VkQueue queue;
+            std::vector<VkSemaphoreSubmitInfo> waits, signals;
+        };
+
+        std::mutex mutex;
+        std::unordered_map<VkCommandBuffer, std::vector<Event>> recordings;
+        std::vector<Event> events;
+        std::vector<Submit> submits;
+
+        void Record(VkCommandBuffer inBuffer, Event inEvent)
+        {
+            std::lock_guard lock(mutex);
+            recordings[inBuffer].push_back(std::move(inEvent));
+        }
+
+        void AppendSubmission(VkQueue inQueue, const VkSubmitInfo2& inSubmit)
+        {
+            std::lock_guard lock(mutex);
+            for (uint32_t i = 0; i < inSubmit.commandBufferInfoCount; ++i)
+            {
+                const auto recording = recordings.extract(inSubmit.pCommandBufferInfos[i].commandBuffer);
+                CHECK_TRUE(!recording.empty(), "Every submitted test command buffer must have captured commands!");
+                for (Event event : recording.mapped())
+                {
+                    event.submit = submits.size();
+                    events.push_back(std::move(event));
+                }
+            }
+            Submit submit{inQueue};
+            for (uint32_t i = 0; i < inSubmit.waitSemaphoreInfoCount; ++i)
+                submit.waits.push_back(inSubmit.pWaitSemaphoreInfos[i]);
+            for (uint32_t i = 0; i < inSubmit.signalSemaphoreInfoCount; ++i)
+                submit.signals.push_back(inSubmit.pSignalSemaphoreInfos[i]);
+            submits.push_back(std::move(submit));
+        }
+
+        auto FindPass(std::string_view inPass) const -> size_t
+        {
+            for (size_t i = 0; i < events.size(); ++i)
+            {
+                if (const auto* name = std::get_if<std::string_view>(&events[i].command); name && *name == inPass)
+                    return i;
+            }
+            throw std::runtime_error("Expected a recorded graph pass: " + std::string(inPass));
+        }
+
+        auto WaitStages(size_t inProducer, size_t inConsumer) const -> VkPipelineStageFlags2
+        {
+            VkPipelineStageFlags2 stages = 0;
+            for (const auto& wait : submits.at(inConsumer).waits)
+            {
+                for (const auto& signal : submits.at(inProducer).signals)
+                {
+                    if (wait.semaphore == signal.semaphore)
+                        stages |= wait.stageMask;
+                }
+            }
+            return stages;
+        }
+    };
+
+    inline static GraphSubmissionTrace* graphTrace = nullptr;
+
+    static VKAPI_ATTR void VKAPI_CALL _CaptureGraphBarrier(VkCommandBuffer inBuffer,
+        VkPipelineStageFlags inSrcStage, VkPipelineStageFlags inDstStage, VkDependencyFlags,
+        uint32_t, const VkMemoryBarrier*, uint32_t inBufferCount, const VkBufferMemoryBarrier* inBuffers,
+        uint32_t inImageCount, const VkImageMemoryBarrier* inImages)
+    {
+        for (uint32_t i = 0; i < inBufferCount; ++i)
+            graphTrace->Record(inBuffer, {inBuffers[i], inSrcStage, inDstStage});
+        for (uint32_t i = 0; i < inImageCount; ++i)
+            graphTrace->Record(inBuffer, {inImages[i], inSrcStage, inDstStage});
+    }
+#endif
 
     struct PreparationStop final : std::runtime_error
     {
@@ -144,7 +241,7 @@ struct ResourceSubmissionTestProbe
         ++activeHooks->destroyedFences;
     }
 
-    static VKAPI_ATTR auto VKAPI_CALL _QueueSubmit(VkQueue, uint32_t inCount,
+    static VKAPI_ATTR auto VKAPI_CALL _QueueSubmit([[maybe_unused]] VkQueue inQueue, uint32_t inCount,
         const VkSubmitInfo2* inSubmits, VkFence) -> VkResult
     {
         _CheckAlive();
@@ -158,6 +255,10 @@ struct ResourceSubmissionTestProbe
             activeHooks->lastWaits.push_back(inSubmits->pWaitSemaphoreInfos[index].semaphore);
         for (uint32_t index = 0; index < inSubmits->signalSemaphoreInfoCount; ++index)
             activeHooks->lastSignals.push_back(inSubmits->pSignalSemaphoreInfos[index].semaphore);
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+        if (graphTrace)
+            graphTrace->AppendSubmission(inQueue, *inSubmits);
+#endif
         ++activeHooks->submitCount;
         if (inSubmits->signalSemaphoreInfoCount == 1)
             activeHooks->producerSignal = inSubmits->pSignalSemaphoreInfos->semaphore;
@@ -333,6 +434,44 @@ struct ResourceSubmissionTestProbe
         return context;
     }
 
+    struct NativeRecordingScope
+    {
+        PFN_vkCreateCommandPool create = vkCreateCommandPool;
+        PFN_vkDestroyCommandPool destroy = vkDestroyCommandPool;
+        PFN_vkAllocateCommandBuffers allocate = vkAllocateCommandBuffers;
+        PFN_vkBeginCommandBuffer begin = vkBeginCommandBuffer;
+        PFN_vkEndCommandBuffer end = vkEndCommandBuffer;
+        MyDevice::QueueFamilyIndices previous;
+
+        explicit NativeRecordingScope(const MyDevice::QueueFamilyIndices& inFamilies)
+            : previous(std::exchange(DeviceCoreTestProbe::Families(), inFamilies))
+        {
+            vkCreateCommandPool = [](VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* pool)
+                { *pool = reinterpret_cast<VkCommandPool>(uintptr_t(7)); return VK_SUCCESS; };
+            vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {};
+            vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* buffer) -> VkResult
+            {
+                static std::atomic<uintptr_t> next = 30;
+                *buffer = reinterpret_cast<VkCommandBuffer>(++next);
+                return VK_SUCCESS;
+            };
+            vkBeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) -> VkResult { return VK_SUCCESS; };
+            vkEndCommandBuffer = [](VkCommandBuffer) -> VkResult { return VK_SUCCESS; };
+            MyTaskScheduler::GetInstance().Create();
+        }
+
+        ~NativeRecordingScope()
+        {
+            MyTaskScheduler::GetInstance().Destroy();
+            DeviceCoreTestProbe::Families() = previous;
+            vkEndCommandBuffer = end;
+            vkBeginCommandBuffer = begin;
+            vkAllocateCommandBuffers = allocate;
+            vkDestroyCommandPool = destroy;
+            vkCreateCommandPool = create;
+        }
+    };
+
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
     static void RenderGraphUsesCallerContext(size_t inFailAtSubmit = 0)
     {
@@ -416,6 +555,297 @@ struct ResourceSubmissionTestProbe
         context->Wait(computeFence);
         CHECK_TRUE(hooks.state.waitCount == 2, "Each graph submission must use its caller's completion fence!");
         context->EndFrame();
+    }
+
+    static void _ExecuteRecordedGraph(const RenderGraph& inGraph, std::span<const std::string_view> inPasses)
+    {
+        struct DeviceIdleScope
+        {
+            PFN_vkDeviceWaitIdle previous = std::exchange(vkDeviceWaitIdle, _DeviceWaitIdle);
+            ~DeviceIdleScope() { vkDeviceWaitIdle = previous; }
+        } idle;
+        // DeviceContext teardown uses the submission fixture's counted idle hook.
+        auto context = _Context();
+        RenderGraphInstance instance(inGraph);
+        HostFence graphicsFence, computeFence;
+        RenderGraphInstance::ExecuteInfo execute;
+        execute.SetDeviceContext(*context);
+        execute.SetGraphicsCompletionFence(graphicsFence);
+        execute.SetComputeCompletionFence(computeFence);
+        for (const auto name : inPasses)
+        {
+            RenderGraphInstance::PassInfo pass;
+            pass.SetProcess([name](RenderGraphInstance::ExecutionContext& inContext)
+            {
+                inContext.RecordCommands([name](CommandBuffer& inCommands)
+                {
+                    inCommands.AppendCommand([name](VkCommandBuffer inBuffer) { graphTrace->Record(inBuffer, {name}); });
+                });
+            });
+            execute.SetUpPass(std::string(name), pass);
+        }
+        context->StartFrame();
+        instance.Execute(execute);
+        CHECK_TRUE(activeHooks->waitCount == 0 && activeHooks->idleCount == 0,
+            "Resource synchronization must not wait for the GPU on the Host!");
+        context->Wait(graphicsFence);
+        context->Wait(computeFence);
+        context->EndFrame();
+    }
+
+    template<typename Barrier>
+    static auto _OwnershipBarriers(const GraphSubmissionTrace& inTrace) -> std::vector<size_t>
+    {
+        std::vector<size_t> result;
+        for (size_t i = 0; i < inTrace.events.size(); ++i)
+        {
+            const auto* barrier = std::get_if<Barrier>(&inTrace.events[i].command);
+            if (barrier && (barrier->srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||
+                barrier->dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED))
+                result.push_back(i);
+        }
+        return result;
+    }
+
+    template<typename Barrier>
+    static void _CheckOwnershipHandoff(const std::vector<size_t>& inBarriers, size_t inReleaseIndex,
+        size_t inLastSourceUse, size_t inFirstDestinationUse, uint32_t inSrcFamily, uint32_t inDstFamily,
+        VkPipelineStageFlags inLastSourceStage, VkAccessFlags inDstAccess)
+    {
+        const auto& trace = *graphTrace;
+        const auto releaseIndex = inBarriers.at(inReleaseIndex);
+        const auto acquireIndex = inBarriers.at(inReleaseIndex + 1);
+        const auto& releaseEvent = trace.events[releaseIndex];
+        const auto& acquireEvent = trace.events[acquireIndex];
+        const auto& release = std::get<Barrier>(releaseEvent.command);
+        const auto& acquire = std::get<Barrier>(acquireEvent.command);
+        CHECK_TRUE(inLastSourceUse < releaseIndex && releaseIndex < acquireIndex && acquireIndex < inFirstDestinationUse,
+            "Release and acquire must bracket the last source use and first destination use!");
+        CHECK_TRUE(release.srcQueueFamilyIndex == inSrcFamily && release.dstQueueFamilyIndex == inDstFamily &&
+            acquire.srcQueueFamilyIndex == inSrcFamily && acquire.dstQueueFamilyIndex == inDstFamily,
+            "Release and acquire must name the same source and destination families!");
+        CHECK_TRUE(release.dstAccessMask == 0 && acquire.srcAccessMask == 0 &&
+            (acquire.dstAccessMask & inDstAccess) == inDstAccess,
+            "A legacy ownership barrier must clear its peer access and cover the destination use!");
+        CHECK_TRUE((releaseEvent.srcStage & (inLastSourceStage | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)) != 0,
+            "The release scope must cover the final use on the source queue!");
+        CHECK_TRUE(trace.submits[releaseEvent.submit].queue == trace.submits[trace.events[inLastSourceUse].submit].queue &&
+            trace.submits[acquireEvent.submit].queue == trace.submits[trace.events[inFirstDestinationUse].submit].queue,
+            "Release and acquire must execute on their respective participating queues!");
+        CHECK_TRUE(trace.WaitStages(releaseEvent.submit, acquireEvent.submit) == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            "The acquire submission must wait for the matching release at ALL_COMMANDS!");
+    }
+
+    static void _RecordSplitFamilyGraph()
+    {
+        RenderGraph graph;
+        RenderGraph::BufferInfo buffer;
+        buffer.SetSize(256);
+        buffer.AddUsage(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        graph.AddBuffer("buffer", buffer);
+        RenderGraph::ImageInfo image;
+        image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        image.CustomizeSize2D(16, 16);
+        image.CustomizeFormat(VK_FORMAT_R8G8B8A8_UNORM);
+        image.CustomizeMipLevels(2);
+        image.CustomizeArrayLayers(2);
+        graph.AddImage("image", image);
+        const RenderGraph::ImageSubresourceRange cell(1, 1);
+
+        RenderGraph::GraphicsPassInfo write;
+        write.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+        write.AddStorageImage("image", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, cell);
+        write.SetNeverCull();
+        graph.AddPass("write", write);
+
+        RenderGraph::GraphicsPassInfo graphicsRead;
+        graphicsRead.AddDescriptorUniformBuffer("buffer", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+        graphicsRead.AddSampledImage("image", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, cell);
+        graphicsRead.SetNeverCull();
+        graph.AddPass("graphics_read", graphicsRead);
+
+        RenderGraph::ComputePassInfo computeRead;
+        computeRead.AddDescriptorUniformBuffer("buffer", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        computeRead.AddSampledImage("image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, cell);
+        computeRead.SetNeverCull();
+        graph.AddPass("compute_first", computeRead);
+        graph.AddPass("compute_second", computeRead);
+        RenderGraph::ComputePassInfo computeReadWrite;
+        computeReadWrite.AddDescriptorStorageBuffer("buffer", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        computeReadWrite.AddSampledImage("image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, cell);
+        computeReadWrite.SetNeverCull();
+        graph.AddPass("compute_read_write", computeReadWrite);
+        graph.AddPass("overwrite", write);
+
+        graph.Build();
+        constexpr std::array<std::string_view, 6> passes{
+            "write", "graphics_read", "compute_first", "compute_second", "compute_read_write", "overwrite"};
+        _ExecuteRecordedGraph(graph, passes);
+
+        const auto& trace = *graphTrace;
+        const auto graphicsReadIndex = trace.FindPass("graphics_read");
+        const auto computeFirstIndex = trace.FindPass("compute_first");
+        const auto computeSecondIndex = trace.FindPass("compute_second");
+        const auto computeReadWriteIndex = trace.FindPass("compute_read_write");
+        const auto overwriteIndex = trace.FindPass("overwrite");
+        CHECK_TRUE(trace.FindPass("write") < graphicsReadIndex && graphicsReadIndex < computeFirstIndex &&
+            computeFirstIndex < computeSecondIndex && computeSecondIndex < computeReadWriteIndex && computeReadWriteIndex < overwriteIndex,
+            "Resource readers must run between the writes and in their respective ownership intervals!");
+
+        const auto bufferTransfers = _OwnershipBarriers<VkBufferMemoryBarrier>(trace);
+        const auto imageTransfers = _OwnershipBarriers<VkImageMemoryBarrier>(trace);
+        CHECK_TRUE(bufferTransfers.size() == 4 && imageTransfers.size() == 4,
+            "Consecutive consumers of one family must share one acquire and one eventual release per resource!");
+        _CheckOwnershipHandoff<VkBufferMemoryBarrier>(bufferTransfers, 0, graphicsReadIndex, computeFirstIndex,
+            GRAPHICS_FAMILY, COMPUTE_FAMILY, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+            VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        _CheckOwnershipHandoff<VkBufferMemoryBarrier>(bufferTransfers, 2, computeReadWriteIndex, overwriteIndex,
+            COMPUTE_FAMILY, GRAPHICS_FAMILY, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        _CheckOwnershipHandoff<VkImageMemoryBarrier>(imageTransfers, 0, graphicsReadIndex, computeFirstIndex,
+            GRAPHICS_FAMILY, COMPUTE_FAMILY, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        _CheckOwnershipHandoff<VkImageMemoryBarrier>(imageTransfers, 2, computeReadWriteIndex, overwriteIndex,
+            COMPUTE_FAMILY, GRAPHICS_FAMILY, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+
+        for (const auto index : bufferTransfers)
+        {
+            const auto& barrier = std::get<VkBufferMemoryBarrier>(trace.events[index].command);
+            CHECK_TRUE(barrier.buffer != VK_NULL_HANDLE && barrier.offset == 0 && barrier.size == 256,
+                "Buffer ownership barriers must transfer the full allocation range!");
+        }
+        for (size_t i = 0; i < imageTransfers.size(); ++i)
+        {
+            const auto& barrier = std::get<VkImageMemoryBarrier>(trace.events[imageTransfers[i]].command);
+            CHECK_TRUE(barrier.image != VK_NULL_HANDLE && barrier.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+                barrier.subresourceRange.baseMipLevel == 1 && barrier.subresourceRange.levelCount == 1 &&
+                barrier.subresourceRange.baseArrayLayer == 1 && barrier.subresourceRange.layerCount == 1 &&
+                barrier.oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                barrier.newLayout == (i < 2 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL),
+                "Both halves of each image transfer must agree on the current and destination layout and range!");
+        }
+        const auto computeQueue = trace.submits[trace.events[computeFirstIndex].submit].queue;
+        constexpr VkPipelineStageFlags graphicsOnlyStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        for (const auto& event : trace.events)
+        {
+            const auto stages = event.srcStage | event.dstStage;
+            if (trace.submits[event.submit].queue == computeQueue)
+                CHECK_TRUE((stages & graphicsOnlyStages) == 0,
+                    "A compute-only queue must not record graphics stage bits from its transfer peer!");
+            else
+                CHECK_TRUE((stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) == 0,
+                    "A graphics-only queue must not record compute stage bits from its transfer peer!");
+        }
+    }
+
+    static void _RecordSameFamilyGraph()
+    {
+        RenderGraph graph;
+        RenderGraph::ImageInfo image;
+        image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        image.CustomizeSize2D(16, 16);
+        image.CustomizeFormat(VK_FORMAT_R8G8B8A8_UNORM);
+        graph.AddImage("image", image);
+
+        RenderGraph::ComputePassInfo write;
+        write.AddStorageImage("image", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        write.SetNeverCull();
+        graph.AddPass("write", write);
+
+        RenderGraph::GraphicsPassInfo vertexRead;
+        vertexRead.AddSampledImage("image", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+        vertexRead.SetNeverCull();
+        graph.AddPass("vertex_read", vertexRead);
+
+        RenderGraph::GraphicsPassInfo fragmentRead;
+        fragmentRead.AddSampledImage("image", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+        fragmentRead.SetNeverCull();
+        graph.AddPass("fragment_read", fragmentRead);
+        graph.AddPass("overwrite", write);
+
+        graph.Build();
+        constexpr std::array<std::string_view, 4> passes{"write", "vertex_read", "fragment_read", "overwrite"};
+        _ExecuteRecordedGraph(graph, passes);
+
+        const auto& trace = *graphTrace;
+        CHECK_TRUE(_OwnershipBarriers<VkImageMemoryBarrier>(trace).empty(),
+            "Distinct queues in the same family must keep their image barrier family indices ignored!");
+        const auto writeIndex = trace.FindPass("write");
+        const auto vertexIndex = trace.FindPass("vertex_read");
+        const auto fragmentIndex = trace.FindPass("fragment_read");
+        const auto overwriteIndex = trace.FindPass("overwrite");
+        CHECK_TRUE(writeIndex < vertexIndex && vertexIndex < fragmentIndex && fragmentIndex < overwriteIndex,
+            "Same-family graphics readers must run between the compute writes!");
+        const auto writeSubmit = trace.events[writeIndex].submit;
+        const auto vertexSubmit = trace.events[vertexIndex].submit;
+        const auto fragmentSubmit = trace.events[fragmentIndex].submit;
+        const auto graphicsQueue = trace.submits[vertexSubmit].queue;
+        CHECK_TRUE(graphicsQueue != trace.submits[writeSubmit].queue, "The fixture must use two native queues!");
+        const auto vertexWait = trace.WaitStages(writeSubmit, vertexSubmit);
+        const auto fragmentWait = vertexWait | trace.WaitStages(writeSubmit, fragmentSubmit);
+        CHECK_TRUE(trace.submits[writeSubmit].signals.size() == 1 && trace.submits[vertexSubmit].waits.size() == 1 &&
+            trace.submits[fragmentSubmit].signals.size() == 1 && trace.submits[trace.events[overwriteIndex].submit].waits.size() == 1,
+            "One handoff per direction must use one signal and one wait despite consecutive readers!");
+        CHECK_TRUE((vertexWait & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) != 0 &&
+            (fragmentWait & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) != 0 &&
+            (fragmentWait & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) == 0,
+            "Same-family queue waits must cover both consecutive reader stages with precise scopes!");
+        CHECK_TRUE(trace.WaitStages(fragmentSubmit, trace.events[overwriteIndex].submit) == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            "The return wait must pair with the final graphics read and use the compute destination stage!");
+
+        size_t sampleTransitions = 0;
+        size_t overwriteTransitions = 0;
+        for (size_t i = 0; i < trace.events.size(); ++i)
+        {
+            const auto& event = trace.events[i];
+            const auto* barrier = std::get_if<VkImageMemoryBarrier>(&event.command);
+            if (!barrier || barrier->oldLayout == barrier->newLayout)
+                continue;
+            if (barrier->newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            {
+                constexpr VkPipelineStageFlags readStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                CHECK_TRUE(writeIndex < i && i < vertexIndex && trace.submits[event.submit].queue == graphicsQueue &&
+                    barrier->oldLayout == VK_IMAGE_LAYOUT_GENERAL && (event.dstStage & readStages) == readStages &&
+                    (barrier->dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0,
+                    "The graphics-side transition must precede and cover both sampled readers!");
+                ++sampleTransitions;
+            }
+            if (barrier->oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            {
+                CHECK_TRUE(fragmentIndex < i && i < overwriteIndex &&
+                    trace.submits[event.submit].queue == trace.submits[writeSubmit].queue && barrier->newLayout == VK_IMAGE_LAYOUT_GENERAL,
+                    "The compute-side transition must follow the final sampled reader and precede the overwrite!");
+                ++overwriteTransitions;
+            }
+        }
+        CHECK_TRUE(sampleTransitions == 1 && overwriteTransitions == 1,
+            "Each change of image layout across same-family queues must occur exactly once!");
+    }
+
+    static void RenderGraphResourceSynchronization()
+    {
+        for (const auto [computeFamily, test] : {std::pair{COMPUTE_FAMILY, &_RecordSplitFamilyGraph},
+            std::pair{GRAPHICS_FAMILY, &_RecordSameFamilyGraph}})
+        {
+            int destroyed = 0;
+            HookScope hooks(destroyed);
+            NativeRecordingScope recording({.graphicsFamily = GRAPHICS_FAMILY, .graphicsAndComputeFamily = computeFamily});
+            struct TraceScope
+            {
+                GraphSubmissionTrace trace;
+                PFN_vkCmdPipelineBarrier barrier = vkCmdPipelineBarrier;
+
+                TraceScope()
+                {
+                    graphTrace = &trace;
+                    vkCmdPipelineBarrier = _CaptureGraphBarrier;
+                }
+                ~TraceScope()
+                {
+                    graphTrace = nullptr;
+                    vkCmdPipelineBarrier = barrier;
+                }
+            } trace;
+            ClasBufferTestFixture::Run(test);
+        }
     }
 #endif
 
@@ -740,43 +1170,9 @@ struct ResourceSubmissionTestProbe
     {
         int destroyed = 0;
         HookScope hooks(destroyed);
-        struct NativeRecordingScope
-        {
-            PFN_vkCreateCommandPool create = vkCreateCommandPool;
-            PFN_vkDestroyCommandPool destroy = vkDestroyCommandPool;
-            PFN_vkAllocateCommandBuffers allocate = vkAllocateCommandBuffers;
-            PFN_vkBeginCommandBuffer begin = vkBeginCommandBuffer;
-            PFN_vkEndCommandBuffer end = vkEndCommandBuffer;
-            std::optional<uint32_t>& family;
-            std::optional<uint32_t> previous;
-
-            explicit NativeRecordingScope(std::optional<uint32_t>& queueFamily)
-                : family(queueFamily), previous(std::exchange(family, 0u))
-            {
-                vkCreateCommandPool = [](VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* pool)
-                    { *pool = reinterpret_cast<VkCommandPool>(uintptr_t(7)); return VK_SUCCESS; };
-                vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {};
-                vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* buffer)
-                {
-                    static std::atomic<uintptr_t> next = 30;
-                    *buffer = reinterpret_cast<VkCommandBuffer>(++next);
-                    return VK_SUCCESS;
-                };
-                vkBeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; };
-                vkEndCommandBuffer = [](VkCommandBuffer) { return VK_SUCCESS; };
-                MyTaskScheduler::GetInstance().Create();
-            }
-            ~NativeRecordingScope()
-            {
-                MyTaskScheduler::GetInstance().Destroy();
-                family = previous;
-                vkEndCommandBuffer = end;
-                vkBeginCommandBuffer = begin;
-                vkAllocateCommandBuffers = allocate;
-                vkDestroyCommandPool = destroy;
-                vkCreateCommandPool = create;
-            }
-        } recording(DeviceCoreTestProbe::Families().transferFamily);
+        auto families = DeviceCoreTestProbe::Families();
+        families.transferFamily = 0;
+        NativeRecordingScope recording(families);
         auto context = _Context();
         context->StartFrame();
         VkCommandBuffer first = VK_NULL_HANDLE, last = VK_NULL_HANDLE;
@@ -900,6 +1296,7 @@ void RunResourceSubmissionTests()
     ResourceSubmissionTestProbe::ConsumerCompletionRecyclesBothAllocators();
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
     ResourceSubmissionTestProbe::RenderGraphUsesCallerContext();
+    ResourceSubmissionTestProbe::RenderGraphResourceSynchronization();
 #endif
     ResourceSubmissionTestProbe::RenderingPreparationRunsWithoutProgramBindings();
     ResourceSubmissionTestProbe::RecordingPayloadOutlivesCpuSources();
