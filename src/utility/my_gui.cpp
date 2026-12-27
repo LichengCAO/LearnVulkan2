@@ -25,7 +25,7 @@ void MyGUI::Create()
 	ImGui::StyleColorsDark();
 
 	// Setup Platform/Renderer backends
-	ImGui_ImplGlfw_InitForVulkan(myDevice.pWindow, true);
+	ImGui_ImplGlfw_InitForVulkan(myDevice.GetWindow(), true);
 	ImGui_ImplVulkan_InitInfo init_info{};
 	init_info.ApiVersion = VK_API_VERSION_1_3;              // Pass in your value of VkApplicationInfo::apiVersion, otherwise will default to header version.
 	init_info.Instance = myDevice.vkInstance;

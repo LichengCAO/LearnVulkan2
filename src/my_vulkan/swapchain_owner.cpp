@@ -27,19 +27,6 @@ auto Enumerate(Query query, Args... args) -> std::vector<T>
 	return values;
 }
 
-auto ChooseExtent(GLFWwindow* window, const VkSurfaceCapabilitiesKHR& capabilities) -> VkExtent2D
-{
-	if (capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max())
-		return capabilities.currentExtent;
-
-	int width, height;
-	glfwGetFramebufferSize(window, &width, &height);
-	return {
-		std::clamp(static_cast<uint32_t>(width), capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
-		std::clamp(static_cast<uint32_t>(height), capabilities.minImageExtent.height, capabilities.maxImageExtent.height)
-	};
-}
-
 auto CreateGeneration(VkDevice device, const VkSwapchainCreateInfoKHR& info)
 	-> IntrusivePtr<VulkanDetail::SwapchainResource>
 {
@@ -88,7 +75,15 @@ void MyDevice::SwapchainOwner::Replace(const MyDevice& device)
 		info.minImageCount = std::min(info.minImageCount, capabilities.maxImageCount);
 	info.imageFormat = surfaceFormat.format;
 	info.imageColorSpace = surfaceFormat.colorSpace;
-	info.imageExtent = ChooseExtent(device.pWindow, capabilities);
+	info.imageExtent = capabilities.currentExtent;
+	if (info.imageExtent.width == std::numeric_limits<uint32_t>::max())
+	{
+		const auto [width, height] = device.m_window.GetFramebufferSize();
+		info.imageExtent = {
+			std::clamp(static_cast<uint32_t>(width), capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
+			std::clamp(static_cast<uint32_t>(height), capabilities.minImageExtent.height, capabilities.maxImageExtent.height)
+		};
+	}
 	CHECK_TRUE(info.imageExtent.width != 0 && info.imageExtent.height != 0, "Swapchain extent must be nonzero!");
 	info.imageArrayLayers = 1;
 	info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;

@@ -60,6 +60,7 @@ set(RUNTIME_SOURCES
     src/my_vulkan/resource/private/partitioned_acceleration_structure.cpp
     src/my_vulkan/resource/sampler.cpp
     src/my_vulkan/swapchain_owner.cpp
+    src/my_vulkan/window_owner.cpp
     src/utility/hash_util.cpp
     src/utility/my_gui.cpp
     src/utility/task_scheduler.cpp
@@ -121,6 +122,21 @@ if(LVK2_BUILD_TESTS)
     endif()
     set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT learn_vulkan_tests)
     add_test(NAME learn_vulkan_tests COMMAND learn_vulkan_tests)
+
+    # Use a static archive for GLFW stubs to avoid DLL imports or duplicate
+    # object definitions. The swapchain suite always uses the null platform.
+    get_target_property(glfw_type glfw TYPE)
+    if(glfw_type STREQUAL "STATIC_LIBRARY")
+        add_executable(window_owner_tests src/test/window_owner_tests.cpp)
+        target_link_libraries(window_owner_tests PRIVATE LVK2::lvk2)
+        if(MSVC)
+            target_compile_options(window_owner_tests PRIVATE /EHsc)
+        endif()
+        add_test(NAME window_owner_tests COMMAND window_owner_tests)
+    else()
+        message(STATUS "Skipping window_owner_tests because GLFW stubs require static GLFW")
+    endif()
+
     if(LVK2_ENABLE_RENDER_GRAPH)
         # Recompile only the Host planner with the extension guards unavailable.
         add_executable(render_graph_no_extensions

@@ -104,17 +104,6 @@ void MyDevice::_InitVolk()
 	VK_CHECK(volkInitialize(), "Failed to initialize volk!");
 }
 
-void MyDevice::_InitGLFW()
-{
-	glfwInit();
-	glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-	glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
-	pWindow = glfwCreateWindow(800, 600, "My Vulkan", nullptr, nullptr);
-	glfwSetWindowUserPointer(pWindow, this);
-	glfwSetFramebufferSizeCallback(pWindow, OnFramebufferResized);
-	glfwSetCursorPosCallback(pWindow, CursorPosCallBack);
-}
-
 void MyDevice::_CreateInstance()
 {
 	vkb::InstanceBuilder instanceBuilder;
@@ -155,7 +144,9 @@ void MyDevice::_CreateInstance()
 
 void MyDevice::_CreateSurface()
 {
-	VK_CHECK(glfwCreateWindowSurface(vkInstance, pWindow, nullptr, &vkSurface), "Failed to create window surface!");
+	VkSurfaceKHR surface = VK_NULL_HANDLE;
+	VK_CHECK(glfwCreateWindowSurface(vkInstance, GetWindow(), nullptr, &surface), "Failed to create window surface!");
+	vkSurface = surface;
 }
 
 void MyDevice::_SelectPhysicalDevice()
@@ -268,7 +259,7 @@ void MyDevice::_CreateLogicalDevice()
 		throw std::runtime_error("Failed to create logic device!");
 	}
 	
-	m_device = deviceBuilderReturn.value();
+	m_device = std::move(deviceBuilderReturn).value();
 	vkDevice = m_device.device;
 	m_dispatchTable = m_device.make_table();
 	volkLoadDevice(vkDevice);
@@ -295,17 +286,16 @@ void MyDevice::_CreateLogicalDevice()
 void MyDevice::_CreateSwapchain()
 {
 	m_swapchain.Replace(*this);
+	m_window.framebufferResized = false;
 }
 
 void MyDevice::RecreateSwapchain()
 {
-	int width = 0;
-	int height = 0;
-	glfwGetFramebufferSize(pWindow, &width, &height);
-	while (width == 0 || height == 0) 
+	for (;;)
 	{
-		glfwGetFramebufferSize(pWindow, &width, &height);
-		glfwWaitEvents();
+		const auto [width, height] = m_window.GetFramebufferSize();
+		if (width != 0 && height != 0) break;
+		m_window.WaitEvents();
 	}
 	WaitIdle();
 	_CreateSwapchain();
@@ -323,17 +313,7 @@ void MyDevice::PresentSwapchainImage(const SwapchainImage& image)
 
 auto MyDevice::NeedRecreateSwapchain() const -> bool
 {
-	return m_swapchain.needRecreate;
-}
-
-bool MyDevice::NeedCloseWindow() const
-{
-    return glfwWindowShouldClose(pWindow);
-}
-
-void MyDevice::StartFrame() const
-{
-	glfwPollEvents();
+	return m_window.framebufferResized || m_swapchain.needRecreate;
 }
 
 void MyDevice::_DestroySwapchain() noexcept
@@ -630,24 +610,32 @@ void MyDevice::_DestroySamplerAllocator()
 
 void MyDevice::Create()
 {
-	m_clusterAccelerationStructureEnabled = false;
-	m_clusterAccelerationStructureRevision = 0;
-	m_partitionedAccelerationStructureEnabled = false;
+	if (m_initialized) return;
+
 	_InitVolk();
-	_InitGLFW();
-	_CreateInstance();
-	_CreateSurface();
-	_SelectPhysicalDevice();
-	_CreateLogicalDevice();
-	_CreateMemoryAllocator();
-	_CreateSamplerAllocator();
-	_CreateRenderTargetCache();
-	_CreatePipelineLayoutAllocator();
-	_CreatePipelineAllocators();
-    _CreateShaderModuleAllocator();
-	_CreateDescriptorSetLayoutAllocator();
-	_CreateSwapchain();
-	m_initialized = true;
+	m_window.Create();
+	try
+	{
+		_CreateInstance();
+		_CreateSurface();
+		_SelectPhysicalDevice();
+		_CreateLogicalDevice();
+		_CreateMemoryAllocator();
+		_CreateSamplerAllocator();
+		_CreateRenderTargetCache();
+		_CreatePipelineLayoutAllocator();
+		_CreatePipelineAllocators();
+		_CreateShaderModuleAllocator();
+		_CreateDescriptorSetLayoutAllocator();
+		_CreateSwapchain();
+		m_initialized = true;
+	}
+	catch (...)
+	{
+		// A partially initialized surface must also be released before its window.
+		Destroy();
+		throw;
+	}
 }
 
 void MyDevice::Destroy()
@@ -662,28 +650,19 @@ void MyDevice::Destroy()
 	_DestroySamplerAllocator();
 	_DestroyMemoryAllocator();
 	vkb::destroy_device(m_device);
+	m_device = {};
+	vkDevice = VK_NULL_HANDLE;
+	vkPhysicalDevice = VK_NULL_HANDLE;
 	m_clusterAccelerationStructureEnabled = false;
 	m_clusterAccelerationStructureRevision = 0;
 	m_partitionedAccelerationStructureEnabled = false;
 	vkb::destroy_surface(m_instance, vkSurface);
+	vkSurface = VK_NULL_HANDLE;
 	vkb::destroy_instance(m_instance);
-	glfwDestroyWindow(pWindow);
-	glfwTerminate();
+	m_instance = {};
+	vkInstance = VK_NULL_HANDLE;
+	m_window.Destroy();
 	m_initialized = false;
-}
-
-UserInput MyDevice::GetUserInput() const
-{
-	UserInput ret = m_userInput;
-	ret.W = (glfwGetKey(pWindow, GLFW_KEY_W) == GLFW_PRESS);
-	ret.S = (glfwGetKey(pWindow, GLFW_KEY_S) == GLFW_PRESS);
-	ret.A = (glfwGetKey(pWindow, GLFW_KEY_A) == GLFW_PRESS);
-	ret.D = (glfwGetKey(pWindow, GLFW_KEY_D) == GLFW_PRESS);
-	ret.Q = (glfwGetKey(pWindow, GLFW_KEY_Q) == GLFW_PRESS);
-	ret.E = (glfwGetKey(pWindow, GLFW_KEY_E) == GLFW_PRESS);
-	ret.LMB = (glfwGetMouseButton(pWindow, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS);
-	ret.RMB = (glfwGetMouseButton(pWindow, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS);
-	return ret;
 }
 
 auto MyDevice::_GetNativeQueues() const -> std::array<VkQueue, 4>
@@ -786,11 +765,6 @@ void MyDevice::WaitIdle() const
 			locks[index] = std::unique_lock(m_queueHostMutexes[index]);
 	}
 	VK_CHECK(vkDeviceWaitIdle(vkDevice), "Failed to wait for device idle!");
-}
-
-double MyDevice::GetTime() const
-{
-    return glfwGetTime();
 }
 
 MemoryAllocator* MyDevice::GetMemoryAllocator()
@@ -1550,21 +1524,6 @@ MyDevice& MyDevice::GetInstance()
 		s_uptrInstance = std::make_unique<MyDevice>();
 	}
 	return *s_uptrInstance;
-}
-
-void MyDevice::OnFramebufferResized(GLFWwindow* _pWindow, int width, int height)
-{
-	auto mydevice = reinterpret_cast<MyDevice*>(glfwGetWindowUserPointer(_pWindow));
-	mydevice->m_swapchain.needRecreate = true;
-}
-
-void MyDevice::CursorPosCallBack(GLFWwindow* _pWindow, double _xPos, double _yPos)
-{
-	// only called when the pos changes
-	auto mydevice = reinterpret_cast<MyDevice*>(glfwGetWindowUserPointer(_pWindow));
-	auto& userInput = mydevice->m_userInput;
-	userInput.xPos = _xPos;
-	userInput.yPos = _yPos;
 }
 
 void MyDevice::_RequireComputeBuildQueue(QueueFamilyType inQueue) const

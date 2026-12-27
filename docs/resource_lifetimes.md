@@ -218,12 +218,37 @@ and allocator alive through every resource reference, exclude teardown/recreatio
 from related operations, and complete GPU uses before the final native release.
 No Image/view release waits for GPU completion implicitly.
 
+### Window and input
+
+The singleton `MyDevice` owns one private `WindowOwner` value. It controls
+process-wide GLFW initialization and termination for the single window.
+Use the main thread for the window lifecycle, event processing, input and
+swapchain recreation. Do not initialize or terminate GLFW independently.
+Calling `Create()` again on a live Device keeps the same window. A failed
+GLFW initialization leaves nothing to release. If window creation fails
+after initialization, the owner terminates GLFW immediately. Later Device
+setup failures use the normal teardown order, releasing the Vulkan surface
+and instance before destroying the window and terminating GLFW. Repeated
+`Destroy()` calls are safe.
+
+Use `MyDevice::GetWindow()` in place of the former `pWindow` field. The
+pointer is null without a window and borrowed until teardown. Shut down
+clients such as ImGui first. Preserve GLFW's window user pointer, which
+identifies the stable `WindowOwner`, and chain the installed callbacks.
+`StartFrame()` polls events. The cursor callback saves the last coordinates.
+`GetUserInput()` copies those coordinates and samples keys and mouse buttons
+synchronously on each call. Recreating the window resets the coordinates.
+
+The framebuffer callback only sets a CPU resize flag. `NeedRecreateSwapchain()`
+combines it with the swapchain's own recreation request. A successful
+replacement clears both signals. Callers still initiate recreation explicitly.
+
 ### Swapchain generations
 
-`MyDevice` owns the GLFW window, surface, device and queues. Its private
+`MyDevice` owns the Vulkan instance, surface, device and queues. Its private
 `SwapchainOwner` holds the current generation, imported image wrappers, extent,
-format and resize flag. The generation is the sole owner of the native
-`VkSwapchainKHR`. It destroys the handle on its creating device at final
+format and recreation requests from Vulkan. The generation alone owns the
+native `VkSwapchainKHR`. It destroys the handle on its creating device at final
 release. The public `vkSwapchain` field has been removed. Use the existing
 acquire, present, extent and format methods on `MyDevice`.
 

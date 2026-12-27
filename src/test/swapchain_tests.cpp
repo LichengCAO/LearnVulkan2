@@ -9,16 +9,12 @@ struct SwapchainTestProbe
 {
     std::unique_ptr<MyDevice> previous = std::move(MyDevice::s_uptrInstance);
     MyDevice& device = MyDevice::GetInstance();
-    bool destroyed = false;
 
     void Initialize()
     {
         glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_NULL);
-        const int initialized = glfwInit();
-        glfwInitHint(GLFW_PLATFORM, GLFW_ANY_PLATFORM);
-        CHECK_TRUE(initialized == GLFW_TRUE, "GLFW null platform initialization failed!");
-        device._InitGLFW();
-        CHECK_TRUE(device.pWindow, "Headless window creation failed!");
+        device.m_window.Create();
+        CHECK_TRUE(device.GetWindow(), "Headless window creation failed!");
         device.vkDevice = reinterpret_cast<VkDevice>(1);
         device.vkPhysicalDevice = reinterpret_cast<VkPhysicalDevice>(2);
         device.vkSurface = reinterpret_cast<VkSurfaceKHR>(3);
@@ -31,19 +27,10 @@ struct SwapchainTestProbe
     // Stand in for DeviceContext submitting the graphics wait.
     static void CommitWait(SwapchainImage& image) { image._CommitAcquireWait(); }
 
-    void Destroy()
-    {
-        device.Destroy();
-        destroyed = true;
-    }
-
     ~SwapchainTestProbe()
     {
-        if (!destroyed)
-        {
-            if (device.pWindow) Destroy();
-            else glfwTerminate();
-        }
+        if (device.GetWindow()) device.Destroy();
+        glfwInitHint(GLFW_PLATFORM, GLFW_ANY_PLATFORM);
         MyDevice::s_uptrInstance = std::move(previous);
     }
 };
@@ -66,13 +53,14 @@ struct NativeState
     std::unordered_map<VkSemaphore, VkSwapchainKHR> semaphores;
     std::unordered_map<VkImageView, VkSwapchainKHR> views;
     uint32_t creates = 0, destroys = 0, semaphoreCreates = 0, semaphoreDestroys = 0;
-    uint32_t waits = 0, acquires = 0, createAttempts = 0;
+    uint32_t waits = 0, acquires = 0, createAttempts = 0, surfaceQueries = 0;
     bool invalidRelease = false;
 };
 NativeState* state = nullptr;
 
 auto VKAPI_PTR Capabilities(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR* caps) -> VkResult
 {
+    ++state->surfaceQueries;
     if (state->fail == Failure::Surface) return VK_ERROR_SURFACE_LOST_KHR;
     *caps = {};
     // Request min + 1 initially, then clamp to a fixed two-image surface.
@@ -290,9 +278,13 @@ void RunSwapchainTests()
     const auto first = native.current;
     const auto firstImage = retained.GetVkImage();
     const auto firstView = retained.GetVkImageView();
-    const int width = device.GetSwapchainExtent().width == 640 ? 800 : 640;
-    glfwSetWindowSize(device.pWindow, width, 480);
-    CHECK_TRUE(device.NeedRecreateSwapchain(), "Window resize must request swapchain recreation!");
+    const auto previousExtent = device.GetSwapchainExtent();
+    const int width = previousExtent.width == 640 ? 800 : 640;
+    glfwSetWindowSize(device.GetWindow(), width, 480);
+    CHECK_TRUE(device.NeedRecreateSwapchain() && native.waits == 0 && native.surfaceQueries == 1 &&
+        native.createAttempts == 1 && native.current == first && native.semaphoreDestroys == 0 &&
+        device.GetSwapchainExtent().width == previousExtent.width && device.GetSwapchainExtent().height == previousExtent.height,
+        "Resize must only signal recreation and leave the current swapchain untouched!");
     device.RecreateSwapchain();
     CHECK_TRUE(native.replaced == first && native.creates == 2 && native.destroys == 0 &&
         native.waits == 1 && native.semaphoreDestroys == 2 && native.semaphores.size() == 2 &&
@@ -347,7 +339,8 @@ void RunSwapchainTests()
     }
 
     const auto waits = native.waits;
-    probe.Destroy();
+    device.Destroy();
+    CHECK_TRUE(!device.GetWindow() && !device.NeedRecreateSwapchain(), "Teardown left stale window or resize state!");
     CHECK_TRUE(native.waits == waits && native.live.empty() && native.views.empty() && native.semaphores.empty() &&
         native.creates == native.destroys && native.semaphoreCreates == native.semaphoreDestroys &&
         !native.invalidRelease, "Destroy must release views and semaphores before each swapchain without waiting!");

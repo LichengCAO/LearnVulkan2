@@ -5,6 +5,7 @@
 #include "image.h"
 #include "sampler.h"
 #include <mutex>
+#include <utility>
 
 class MemoryAllocator;
 class DeviceContext;
@@ -62,6 +63,7 @@ class MyDevice final
 {
 	friend struct InlineExecutionTestProbe;
 	friend struct SwapchainTestProbe;
+	friend struct WindowTestProbe;
 	friend class SubmissionManager;
 	friend class Buffer;
 	friend class CommandBuffer;
@@ -103,6 +105,30 @@ private:
 		}
 	};
 
+	// GLFW stores this object's address for callbacks. Keep it stable for the
+	// entire window lifetime, including synchronous event delivery.
+	struct WindowOwner
+	{
+		GLFWwindow* handle = nullptr;
+		double xPos = 0.0;
+		double yPos = 0.0;
+		bool framebufferResized = false;
+
+		WindowOwner() = default;
+		WindowOwner(const WindowOwner&) = delete;
+		auto operator=(const WindowOwner&) -> WindowOwner& = delete;
+		~WindowOwner();
+
+		void Create();
+		void Destroy() noexcept;
+		auto ShouldClose() const -> bool;
+		void PollEvents() const;
+		void WaitEvents() const;
+		auto GetFramebufferSize() const -> std::pair<int, int>;
+		auto GetUserInput() const -> UserInput;
+		auto GetTime() const -> double;
+	};
+
 	struct SwapchainOwner
 	{
 		// Generation outlives the wrappers even when a pending replacement unwinds.
@@ -121,6 +147,7 @@ private:
 private:
 	static std::unique_ptr<MyDevice> s_uptrInstance;
 
+	WindowOwner			m_window;
 	vkb::Instance		m_instance;
 	vkb::PhysicalDevice m_physicalDevice;
 	VkPhysicalDeviceProperties m_cachedPhysicalDeviceProperties{};
@@ -141,7 +168,6 @@ private:
 	bool m_clusterAccelerationStructureEnabled = false;
 	uint32_t m_clusterAccelerationStructureRevision = 0;
 	bool m_partitionedAccelerationStructureEnabled = false;
-	UserInput			m_userInput{};
 	std::unique_ptr<MemoryAllocator> m_uptrMemoryAllocator;
 	std::unique_ptr<DescriptorSetLayoutAllocator> m_uptrDescriptorSetLayoutAllocator;
 	std::mutex m_renderTargetCacheMutex;
@@ -167,7 +193,6 @@ private:
 	QueueFamilyIndices		 _GetQueueFamilyIndices(VkPhysicalDevice physicalDevice) const;
 
 	void _InitVolk();
-	void _InitGLFW();
 	void _CreateInstance();
 	void _CreateSurface();
 	void _SelectPhysicalDevice();
@@ -205,7 +230,6 @@ private:
 	void _AddBindlessExtensionsAndFeatures(vkb::PhysicalDeviceSelector& _selector) const;
 
 public:
-	GLFWwindow*			pWindow = nullptr;
 	VkInstance			vkInstance = VK_NULL_HANDLE;
 	VkSurfaceKHR		vkSurface = VK_NULL_HANDLE;
 	VkPhysicalDevice	vkPhysicalDevice = VK_NULL_HANDLE;
@@ -227,7 +251,10 @@ public:
 	
 	auto NeedRecreateSwapchain() const -> bool;
 	
-	bool NeedCloseWindow() const;
+	// Use GLFW and sample input on the main thread. The window is borrowed
+	// until Destroy. Preserve its user pointer and chain the installed callbacks.
+	auto GetWindow() const noexcept -> GLFWwindow*;
+	auto NeedCloseWindow() const -> bool;
 	
 	void StartFrame() const;
 	
@@ -239,12 +266,12 @@ public:
 	
 	auto GetSwapchainFormat() const -> VkFormat;
 	
-	UserInput GetUserInput() const;
+	auto GetUserInput() const -> UserInput;
 
 	void WaitIdle() const;
 	
 	// Get time, in seconds
-	double GetTime() const;
+	auto GetTime() const -> double;
 
 	MemoryAllocator* GetMemoryAllocator();
 
