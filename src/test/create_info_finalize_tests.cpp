@@ -13,6 +13,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <mutex>
+#include <semaphore>
 #include <thread>
 #include <type_traits>
 #if defined(_MSC_VER) && defined(_DEBUG)
@@ -244,6 +247,11 @@ struct NativeStage final
 };
 struct NativeState final
 {
+    struct PendingDescriptor
+    {
+        std::binary_semaphore entered{0}, resume{0};
+    };
+    PendingDescriptor* pendingDescriptor = nullptr;
     uintptr_t nextHandle = 100;
     uint32_t calls = 0, moduleCreates = 0, moduleDestroys = 0;
     uint32_t layoutCreates = 0, computeCreates = 0, graphicsCreates = 0, rayCreates = 0, groupReads = 0, passCreates = 0;
@@ -307,6 +315,11 @@ void VKAPI_PTR DestroyModule(VkDevice device, VkShaderModule module, const VkAll
 auto VKAPI_PTR CreateDescriptorLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo* info,
     const VkAllocationCallbacks*, VkDescriptorSetLayout* output) -> VkResult
 {
+    if (auto* pending = nativeState->pendingDescriptor)
+    {
+        pending->entered.release();
+        if (!pending->resume.try_acquire_for(std::chrono::seconds(10))) return VK_TIMEOUT;
+    }
     ++nativeState->calls; ++nativeState->descriptorCreates;
     if (nativeState->failDescriptor) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     *output = CreateInfoFinalizeTestProbe::Handle<VkDescriptorSetLayout>(nativeState->nextHandle++);
@@ -1227,6 +1240,7 @@ void TestProgramNativeCreationUsesFinalizedSnapshotsAndCleansFailures()
         "Failed compute creation must clear its wrapper while retaining its cached native shader!");
     environment.state.failCompute = false;
     MyDevice::GetInstance().CreateComputeShaderProgram(*compute, computeInfo);
+    const auto retryComputeInfo = computeInfo;
     computeInfo.Reset();
     CHECK_TRUE(compute->GetVkPipeline() != VK_NULL_HANDLE && environment.state.stages.size() == 1 &&
         environment.state.stages[0].stage == VK_SHADER_STAGE_COMPUTE_BIT && environment.state.stages[0].entry == "main",
@@ -1317,7 +1331,26 @@ void TestProgramNativeCreationUsesFinalizedSnapshotsAndCleansFailures()
         "Named RT group metadata and handles must remain owned after resetting the description!");
     const auto copiedGroups = rays->GetShaderGroupSet();
     const auto pipelineDestroysBeforeProgramRelease = environment.state.pipelineDestroys;
-    compute.reset(); graphics.reset(); rays.reset();
+    const auto computeHandle = compute->GetVkPipeline();
+    const auto computeCreates = environment.state.computeCreates;
+    // Ray release can consult the other pipeline caches. Hand it to another
+    // thread and exclude those probes from compute creation and destruction.
+    std::mutex pipelines;
+    auto release = std::async(std::launch::async, [&]
+    {
+        std::lock_guard lock(pipelines);
+        rays.reset();
+    });
+    {
+        std::lock_guard lock(pipelines);
+        compute.reset();
+        ComputeShaderProgram replacement;
+        MyDevice::GetInstance().CreateComputeShaderProgram(replacement, retryComputeInfo);
+        CHECK_TRUE(replacement.GetVkPipeline() == computeHandle && environment.state.computeCreates == computeCreates,
+            "Caller-coordinated Program release must preserve the shared compute pipeline!");
+    }
+    release.get();
+    graphics.reset();
     CHECK_TRUE(environment.state.pipelineDestroys == pipelineDestroysBeforeProgramRelease &&
         copiedGroups.GetGroupData("primary").handle == std::vector<uint8_t>(8, 0x5a),
         "Program release must preserve Device-cached pipelines and copied RT host metadata!");
@@ -1461,6 +1494,57 @@ void TestRenderPassHostFailureRollsBackNativeCreation()
 #endif
 }
 
+void TestIndependentCacheRequests()
+{
+    NativeEnvironment environment;
+    auto& device = MyDevice::GetInstance();
+    DescriptorSetLayoutCreateInfo direct;
+    direct.SetBinding(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT);
+    ShaderEntryReflection entry{};
+    entry.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    entry.descriptors.push_back({"values", 0, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1});
+    ShaderProgramReflection reflection;
+    reflection.Create({entry});
+    PipelineLayoutCreateInfo info;
+    info.SetReflection(reflection).Finalize();
+
+    // Pause the outer layout request inside the child cache's native miss.
+    // The stub touches its shared counters only after the independent call finishes.
+    NativeState::PendingDescriptor pending;
+    environment.state.pendingDescriptor = &pending;
+    std::mutex descriptorCache;
+    PipelineLayout layout;
+    auto outer = std::async(std::launch::async, [&]
+    {
+        std::lock_guard lock(descriptorCache);
+        device.GetOrCreatePipelineLayout(layout, info);
+    });
+    CHECK_TRUE(pending.entered.try_acquire_for(std::chrono::seconds(10)), "Descriptor creation did not start!");
+    DescriptorSetLayout child;
+    auto other = std::async(std::launch::async, [&]
+    {
+        std::lock_guard lock(descriptorCache);
+        device.GetOrCreateDescriptorSetLayout(child, direct);
+    });
+    VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    compute.layout = CreateInfoFinalizeTestProbe::Handle<VkPipelineLayout>(41);
+    compute.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    compute.stage.module = CreateInfoFinalizeTestProbe::Handle<VkShaderModule>(42);
+    compute.stage.pName = "main";
+    const auto pipeline = device.CreateComputePipeline(compute);
+    pending.resume.release();
+    outer.get();
+    other.get();
+    environment.state.pendingDescriptor = nullptr;
+    CHECK_TRUE(pipeline != VK_NULL_HANDLE && device.CreateComputePipeline(compute) == pipeline &&
+        environment.state.computeCreates == 1, "Independent compute creation must publish a reusable pipeline!");
+    CHECK_TRUE(child.GetVkDescriptorSetLayout() != VK_NULL_HANDLE &&
+        layout.GetDescriptorSetLayout(0).GetVkDescriptorSetLayout() == child.GetVkDescriptorSetLayout() &&
+        environment.state.descriptorCreates == 1 && environment.state.layoutCreates == 1,
+        "Caller-serialized direct and nested layout requests must share a single native child!");
+}
+
 void TestConcurrentRenderPassCacheRequests()
 {
     NativeEnvironment environment;
@@ -1487,6 +1571,7 @@ void TestConcurrentRenderPassCacheRequests()
 
 void RunCreateInfoFinalizeTests()
 {
+    TestIndependentCacheRequests();
     TestUnfinalizedDescriptionsNeverReachVulkan();
     TestShaderModuleOwnsFinalizedCodeAndEntryNames();
     TestShaderModuleKeysSnapshotsAndGuards();

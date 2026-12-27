@@ -484,7 +484,7 @@ auto SubmissionManager::_AdvanceCompletion(
 	SubmissionFrontier completedFrontier = m_completedFrontier;
 	completedFrontier.Merge(inSubmissionFrontier);
 
-	size_t completedFenceCount = 0;
+	std::vector<VkFence> completedVkFences;
 	size_t completedCallbackCount = 0;
 	for (size_t queueIndex = 0; queueIndex < m_queueStateCount; ++queueIndex)
 	{
@@ -495,15 +495,19 @@ auto SubmissionManager::_AdvanceCompletion(
 			{
 				break;
 			}
-			++completedFenceCount;
+			completedVkFences.push_back(record.vkFence);
 			completedCallbackCount += record.callbacks.size();
 		}
 	}
 
-	std::vector<VkFence> completedVkFences;
 	std::vector<HostFence::Callback> completedCallbacks;
-	completedVkFences.reserve(completedFenceCount);
 	completedCallbacks.reserve(completedCallbackCount);
+	// Preserve pending records and their callbacks if allocation or the
+	// native batch reset fails. After reset the remaining moves cannot throw.
+	if (!completedVkFences.empty())
+	{
+		m_fenceAllocator.FreeVkFence(completedVkFences.data(), completedVkFences.size());
+	}
 	for (size_t queueIndex = 0; queueIndex < m_queueStateCount; ++queueIndex)
 	{
 		QueueState& state = m_queueStates[queueIndex];
@@ -514,7 +518,6 @@ auto SubmissionManager::_AdvanceCompletion(
 				state.pendingHostFences[completedRecordCount].submissionFrontier))
 		{
 			HostFenceRecord& record = state.pendingHostFences[completedRecordCount];
-			completedVkFences.push_back(record.vkFence);
 			for (HostFence::Callback& callback : record.callbacks)
 			{
 				completedCallbacks.push_back(std::move(callback));
@@ -524,11 +527,6 @@ auto SubmissionManager::_AdvanceCompletion(
 		state.pendingHostFences.erase(
 			state.pendingHostFences.begin(),
 			state.pendingHostFences.begin() + static_cast<std::ptrdiff_t>(completedRecordCount));
-	}
-
-	if (!completedVkFences.empty())
-	{
-		m_fenceAllocator.FreeVkFence(completedVkFences.data(), completedVkFences.size());
 	}
 
 	m_completedFrontier = completedFrontier;

@@ -1,6 +1,7 @@
 #include "common.h"
 #include "my_vulkan/device.h"
 #include "my_vulkan/allocator/private/descriptor_set_layout_allocator.h"
+#include "my_vulkan/allocator/private/sampler_allocator.h"
 #include "my_vulkan/resource/descriptor.h"
 #include "my_vulkan/resource/private/dynamic_descriptor_pool.h"
 #include <atomic>
@@ -23,6 +24,11 @@ auto RunDescriptorPoolFatalCase(std::string_view argument) -> int;
 
 struct DescriptorPoolTestProbe
 {
+    static auto ExchangeSamplers(std::unique_ptr<SamplerAllocator> replacement) -> std::unique_ptr<SamplerAllocator>
+    {
+        return std::exchange(MyDevice::GetInstance().m_uptrSamplerAllocator, std::move(replacement));
+    }
+
     static auto ImageViewForTest(std::function<void(VkImageView)> destroy) -> ImageView
     {
         ImageView view;
@@ -63,6 +69,7 @@ struct NativeState
     std::atomic_uint active{0};
     std::unordered_map<VkDescriptorPool, Page> pages;
     std::unordered_map<VkDescriptorSet, VkDescriptorPool> sets;
+    std::unordered_map<VkDescriptorSet, VkSampler> samplerWrites;
     uint32_t maxStorage = 0;
     VkImageLayout expectedLayouts[2] = { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 };
@@ -162,6 +169,14 @@ void VKAPI_PTR Update(VkDevice, uint32_t count, const VkWriteDescriptorSet* writ
         CHECK_TRUE(state->sets.contains(write.dstSet), "Writes must target a successfully allocated set!");
         CHECK_TRUE(write.sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET && write.descriptorCount == 1,
             "Each description item must produce one initialized write!");
+        if (write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || write.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+        {
+            CHECK_TRUE(write.pImageInfo != nullptr && write.pImageInfo->sampler != VK_NULL_HANDLE &&
+                (write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || write.pImageInfo->imageView == Handle<VkImageView>(9000)),
+                "Sampler writes must contain the resolved sampler and any combined image view!");
+            state->samplerWrites[write.dstSet] = write.pImageInfo->sampler;
+            continue;
+        }
         CHECK_TRUE(write.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && write.dstBinding < 2 && write.dstArrayElement == 0,
             "Sampled-image bindings must preserve their destination and type!");
         CHECK_TRUE(write.pImageInfo != nullptr && write.pBufferInfo == nullptr && write.pTexelBufferView == nullptr,
@@ -518,6 +533,62 @@ void TestGrowthAndFailures()
     CHECK_TRUE(state->allocations == allocateBefore, "Invalid layout or writes must fail before native allocation!");
     checked.reset();
 }
+void TestTransientSamplerReassignment()
+{
+    Environment environment;
+    struct SamplerScope
+    {
+        PFN_vkCreateSampler create = vkCreateSampler;
+        PFN_vkDestroySampler destroy = vkDestroySampler;
+        std::unique_ptr<SamplerAllocator> previous;
+        SamplerScope()
+        {
+            auto allocator = std::make_unique<SamplerAllocator>();
+            allocator->Create();
+            previous = DescriptorPoolTestProbe::ExchangeSamplers(std::move(allocator));
+            vkCreateSampler = +[](VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler* out) -> VkResult
+            {
+                *out = Handle<VkSampler>(state->next++);
+                return VK_SUCCESS;
+            };
+            vkDestroySampler = +[](VkDevice, VkSampler, const VkAllocationCallbacks*) {};
+        }
+        ~SamplerScope()
+        {
+            DescriptorPoolTestProbe::ExchangeSamplers(std::move(previous)).reset();
+            vkCreateSampler = create;
+            vkDestroySampler = destroy;
+        }
+    } samplerScope;
+    auto& device = MyDevice::GetInstance();
+    Sampler first, second;
+    device.GetOrCreateSampler(first, {});
+    device.GetOrCreateSampler(second, SamplerCreateInfo{}.CustomizeAddressMode(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE));
+    auto view = DescriptorPoolTestProbe::ImageViewForTest([](VkImageView) {});
+    for (const auto type : {VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER})
+    {
+        DescriptorSetLayoutCreateInfo info;
+        info.SetBinding(0, type, VK_SHADER_STAGE_COMPUTE_BIT);
+        DescriptorSetLayout layout;
+        device.GetOrCreateDescriptorSetLayout(layout, info);
+        VulkanDetail::DynamicDescriptorPool pool;
+        pool.Create();
+        Sampler current = first;
+        DescriptorSetDesc desc;
+        if (type == VK_DESCRIPTOR_TYPE_SAMPLER) desc.SetSampler(0, current);
+        else desc.SetCombinedImageSampler(0, view, current);
+        const auto original = pool.GetOrAllocateTransient(layout, desc);
+        current = second;
+        const auto changed = pool.GetOrAllocateTransient(layout, desc);
+        CHECK_TRUE(changed != original && state->samplerWrites.at(original) == first.GetVkSampler() &&
+            state->samplerWrites.at(changed) == second.GetVkSampler(),
+            "Reassigning a sampler wrapper must produce a new set and preserve the first native binding!");
+        current = first;
+        CHECK_TRUE(pool.GetOrAllocateTransient(layout, desc) == original,
+            "Resolving the original sampler again must reuse its previous transient set!");
+    }
+}
+
 void TestDynamicAndRollback()
 {
     Environment environment;
@@ -553,6 +624,15 @@ void TestDynamicAndRollback()
     const auto allocations = state->allocations;
     CHECK_TRUE(dynamic.GetOrAllocateTransient(layout, reordered) == first && state->allocations == allocations,
         "Equivalent dynamic descriptions must share a cached set!");
+    {
+        Sampler empty;
+        DescriptorSetDesc invalid;
+        invalid.SetCombinedImageSampler(0, view, empty);
+        invalid.SetImage(1, view);
+        ExpectFailure([&] { static_cast<void>(dynamic.GetOrAllocateTransient(layout, invalid)); });
+        CHECK_TRUE(dynamic.GetOrAllocateTransient(layout, description) == first && state->allocations == allocations,
+            "An empty sampler on an image-only binding must fail before allocation and preserve the cached image set!");
+    }
     for (uint32_t i = 0; i < 5; ++i)
     {
         DescriptorSetDesc distinct;
@@ -758,6 +838,7 @@ void RunDescriptorPoolTests()
     TestReferenceCountedPoolLifetime();
     TestExplicitFree();
     TestGrowthAndFailures();
+    TestTransientSamplerReassignment();
     TestDynamicAndRollback();
     TestExternallySynchronizedPoolAccess();
     TestIndependentPoolsOnDifferentThreads();

@@ -290,8 +290,10 @@ public:
 		const GraphicsShaderProgramCreateInfo& inCreateInfo);
 
 	// Caller coordinates the shader-module cache, both layout caches, the ray tracing
-	// pipeline cache and supplied VkPipelineCache with all related accesses and teardown. Destruction
-	// probes the Graphics, Compute and RayTracing caches through DestroyPipeline.
+	// pipeline cache and supplied VkPipelineCache with all related accesses and teardown.
+	// Include Graphics and Compute cache probes during creation: a failure after
+	// pipeline acquisition destroys the temporary Program via DestroyPipeline,
+	// just like normal Program destruction.
 	// An opted-in CLAS pipeline requires the enabled clusterAccelerationStructure feature.
 	// No internal locking or GPU wait.
 	void CreateRayTracingShaderProgram(RayTracingShaderProgram& outProgram,

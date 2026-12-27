@@ -26,8 +26,17 @@ auto FenceAllocator::_CreateVkFenceWithResult()->std::pair<VkFence, VkResult>
 	FenceEntry entry{};
 	entry.vkFence = fence;
 	entry.allocated = true;
-	m_vecFenceEntries.push_back(entry);
-	m_mapFenceToIndex.insert({ fence, index });
+	try
+	{
+		m_vecFenceEntries.push_back(entry);
+		CHECK_TRUE(m_mapFenceToIndex.emplace(fence, index).second, "Fence is already tracked!");
+	}
+	catch (...)
+	{
+		if (m_vecFenceEntries.size() > index) m_vecFenceEntries.pop_back();
+		vkDestroyFence(MyDevice::GetInstance().vkDevice, fence, nullptr);
+		throw;
+	}
 
 	return { fence, VK_SUCCESS };
 }

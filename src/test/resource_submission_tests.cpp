@@ -13,6 +13,29 @@
 
 #include <set>
 #include <utility>
+#if defined(_MSC_VER) && defined(_DEBUG)
+#include <crtdbg.h>
+
+namespace
+{
+thread_local bool failNextAllocation = false;
+auto __cdecl FailPublication(int type, void*, size_t, int block, long, const unsigned char*, int) -> int
+{
+    if (type == _HOOK_ALLOC && block != _CRT_BLOCK && std::exchange(failNextAllocation, false))
+        return 0;
+    return 1;
+}
+struct PublicationFailureScope
+{
+    _CRT_ALLOC_HOOK previous = _CrtSetAllocHook(FailPublication);
+    ~PublicationFailureScope()
+    {
+        failNextAllocation = false;
+        _CrtSetAllocHook(previous);
+    }
+};
+}
+#endif
 
 struct ResourceSubmissionTestProbe
 {
@@ -22,19 +45,22 @@ struct ResourceSubmissionTestProbe
         bool expectAlive = true;
         VkResult nextSubmit = VK_SUCCESS;
         VkResult nextWait = VK_SUCCESS;
+        VkResult nextReset = VK_SUCCESS;
+        bool failPublication = false;
         uintptr_t nextFence = 100;
+        uintptr_t nextSemaphore = 200;
+        size_t destroyedFences = 0;
+        size_t destroyedSemaphores = 0;
         size_t waitCount = 0;
         size_t submitCount = 0;
         size_t statusCount = 0;
         size_t resetCount = 0;
         std::set<VkFence> signaled;
-#if MY_VULKAN_ENABLE_RENDER_GRAPH
         size_t idleCount = 0;
         size_t discardedSignals = 0;
         VkSemaphore producerSignal = VK_NULL_HANDLE;
         VkSemaphore consumerWait = VK_NULL_HANDLE;
         VkPipelineStageFlags2 waitStage = 0;
-#endif
     };
 
     inline static HookState* activeHooks = nullptr;
@@ -90,6 +116,9 @@ struct ResourceSubmissionTestProbe
         const VkAllocationCallbacks*, VkFence* outFence) -> VkResult
     {
         *outFence = reinterpret_cast<VkFence>(++activeHooks->nextFence);
+#if defined(_MSC_VER) && defined(_DEBUG)
+        failNextAllocation = activeHooks->failPublication;
+#endif
         return VK_SUCCESS;
     }
 
@@ -97,12 +126,17 @@ struct ResourceSubmissionTestProbe
         const VkFence* inFences) -> VkResult
     {
         ++activeHooks->resetCount;
+        if (const auto result = std::exchange(activeHooks->nextReset, VK_SUCCESS); result != VK_SUCCESS)
+            return result;
         for (uint32_t index = 0; index < inCount; ++index)
             activeHooks->signaled.erase(inFences[index]);
         return VK_SUCCESS;
     }
 
-    static VKAPI_ATTR void VKAPI_CALL _DestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*) {}
+    static VKAPI_ATTR void VKAPI_CALL _DestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*)
+    {
+        ++activeHooks->destroyedFences;
+    }
 
     static VKAPI_ATTR auto VKAPI_CALL _QueueSubmit(VkQueue, uint32_t inCount,
         const VkSubmitInfo2* inSubmits, VkFence) -> VkResult
@@ -110,7 +144,6 @@ struct ResourceSubmissionTestProbe
         _CheckAlive();
         CHECK_TRUE(inCount == 1 && inSubmits != nullptr, "Expected one native queue submission!");
         ++activeHooks->submitCount;
-#if MY_VULKAN_ENABLE_RENDER_GRAPH
         if (inSubmits->signalSemaphoreInfoCount == 1)
             activeHooks->producerSignal = inSubmits->pSignalSemaphoreInfos->semaphore;
         if (inSubmits->waitSemaphoreInfoCount == 1)
@@ -118,7 +151,6 @@ struct ResourceSubmissionTestProbe
             activeHooks->consumerWait = inSubmits->pWaitSemaphoreInfos->semaphore;
             activeHooks->waitStage = inSubmits->pWaitSemaphoreInfos->stageMask;
         }
-#endif
         return std::exchange(activeHooks->nextSubmit, VK_SUCCESS);
     }
 
@@ -148,26 +180,26 @@ struct ResourceSubmissionTestProbe
 
     static VKAPI_ATTR auto VKAPI_CALL _DeviceWaitIdle(VkDevice) -> VkResult
     {
-#if MY_VULKAN_ENABLE_RENDER_GRAPH
         ++activeHooks->idleCount;
-#endif
         return VK_SUCCESS;
     }
 
-#if MY_VULKAN_ENABLE_RENDER_GRAPH
     static VKAPI_ATTR auto VKAPI_CALL _CreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
         const VkAllocationCallbacks*, VkSemaphore* outSemaphore) -> VkResult
     {
-        *outSemaphore = reinterpret_cast<VkSemaphore>(uintptr_t(201));
+        *outSemaphore = reinterpret_cast<VkSemaphore>(++activeHooks->nextSemaphore);
+#if defined(_MSC_VER) && defined(_DEBUG)
+        failNextAllocation = activeHooks->failPublication;
+#endif
         return VK_SUCCESS;
     }
 
     static VKAPI_ATTR void VKAPI_CALL _DestroySemaphore(VkDevice, VkSemaphore semaphore, const VkAllocationCallbacks*)
     {
+        ++activeHooks->destroyedSemaphores;
         if (semaphore == activeHooks->producerSignal && activeHooks->idleCount != 0)
             ++activeHooks->discardedSignals;
     }
-#endif
 
     static VKAPI_ATTR void VKAPI_CALL _DestroyImage(VkDevice inDevice, VkImage inImage, const VkAllocationCallbacks*)
     {
@@ -187,10 +219,8 @@ struct ResourceSubmissionTestProbe
         PFN_vkGetFenceStatus getFenceStatus = vkGetFenceStatus;
         PFN_vkDeviceWaitIdle deviceWaitIdle = vkDeviceWaitIdle;
         PFN_vkDestroyImage destroyImage = vkDestroyImage;
-#if MY_VULKAN_ENABLE_RENDER_GRAPH
         PFN_vkCreateSemaphore createSemaphore = vkCreateSemaphore;
         PFN_vkDestroySemaphore destroySemaphore = vkDestroySemaphore;
-#endif
         VkDevice device = VK_NULL_HANDLE;
         std::array<VkQueue, 3> queues{};
 
@@ -213,10 +243,8 @@ struct ResourceSubmissionTestProbe
             vkGetFenceStatus = _GetFenceStatus;
             vkDeviceWaitIdle = _DeviceWaitIdle;
             vkDestroyImage = _DestroyImage;
-#if MY_VULKAN_ENABLE_RENDER_GRAPH
             vkCreateSemaphore = _CreateSemaphore;
             vkDestroySemaphore = _DestroySemaphore;
-#endif
         }
 
         HookScope(const HookScope&) = delete;
@@ -237,10 +265,8 @@ struct ResourceSubmissionTestProbe
             vkGetFenceStatus = getFenceStatus;
             vkDeviceWaitIdle = deviceWaitIdle;
             vkDestroyImage = destroyImage;
-#if MY_VULKAN_ENABLE_RENDER_GRAPH
             vkCreateSemaphore = createSemaphore;
             vkDestroySemaphore = destroySemaphore;
-#endif
             activeHooks = nullptr;
         }
     };
@@ -362,6 +388,88 @@ struct ResourceSubmissionTestProbe
         }
     }
 #endif
+
+    static void SynchronizationPublicationRollback()
+    {
+#if defined(_MSC_VER) && defined(_DEBUG)
+        int destroyed = 0;
+        HookScope hooks(destroyed);
+        {
+            FenceAllocator fences;
+            SemaphoreAllocator semaphores;
+            fences.Create();
+            semaphores.Create();
+            auto expectFailure = [](auto allocate)
+            {
+                PublicationFailureScope scope;
+                try { allocate(); }
+                catch (const std::bad_alloc&) { return; }
+                CHECK_TRUE(false, "Injected Host allocation failure must reach the caller!");
+            };
+            hooks.state.failPublication = true;
+            expectFailure([&] { fences.CreateOrGetVkFence(); });
+            expectFailure([&] { semaphores.Allocate(); });
+            hooks.state.failPublication = false;
+            CHECK_TRUE(hooks.state.destroyedFences == 1 && hooks.state.destroyedSemaphores == 1,
+                "Unpublished native synchronization objects must be destroyed immediately!");
+            const auto fence = fences.CreateOrGetVkFence();
+            const auto semaphore = semaphores.Allocate();
+            fences.FreeVkFence(&fence, 1);
+            semaphores.Free(semaphore);
+            expectFailure([&]
+            {
+                failNextAllocation = true;
+                semaphores.Allocate();
+            });
+            CHECK_TRUE(semaphores.Allocate() == semaphore && fences.CreateOrGetVkFence() == fence,
+                "A failed publication must preserve previously recycled handles for retry!");
+        }
+        CHECK_TRUE(hooks.state.destroyedFences == 2 && hooks.state.destroyedSemaphores == 2,
+            "Teardown must destroy successful retries without releasing rolled-back objects again!");
+#endif
+    }
+
+    static void ConsumerCompletionRecyclesBothAllocators()
+    {
+        int destroyed = 0;
+        HookScope hooks(destroyed);
+        {
+            int callbacks = 0;
+            SubmissionManager manager;
+            QueueDependency dependency;
+            HostFence producer, consumer;
+            for (int round = 1; round <= 2; ++round)
+            {
+                hooks.state.producerSignal = hooks.state.consumerWait = VK_NULL_HANDLE;
+                producer.AddCallback([&] { ++callbacks; });
+                consumer.AddCallback([&] { ++callbacks; });
+                manager.Submit(QueueFamilyType::GRAPHICS,
+                    SubmissionManager::SubmitInfo{}.AddSignalQueueDependency(dependency).SetFence(producer));
+                manager.Submit(QueueFamilyType::COMPUTE,
+                    SubmissionManager::SubmitInfo{}.AddWaitQueueDependency(dependency).SetFence(consumer));
+                CHECK_TRUE(hooks.state.producerSignal != VK_NULL_HANDLE &&
+                    hooks.state.consumerWait == hooks.state.producerSignal,
+                    "The consumer must wait on the producer's binary semaphore!");
+                if (round == 1)
+                {
+                    hooks.state.nextReset = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    bool failed = false;
+                    try { manager.Wait(consumer); }
+                    catch (const std::runtime_error&) { failed = true; }
+                    CHECK_TRUE(failed && callbacks == 0,
+                        "Failed fence reset must leave both callbacks pending for retry!");
+                }
+                manager.Wait(consumer);
+                CHECK_TRUE(callbacks == round * 2 && manager.Poll(producer),
+                    "Consumer completion must also retire its producer and run both callbacks!");
+            }
+            CHECK_TRUE(hooks.state.nextFence == 102 && hooks.state.nextSemaphore == 201 &&
+                hooks.state.destroyedFences == 0 && hooks.state.destroyedSemaphores == 0,
+                "A completed dependency chain must make both fences and the semaphore reusable!");
+        }
+        CHECK_TRUE(hooks.state.destroyedFences == 2 && hooks.state.destroyedSemaphores == 1,
+            "Manager teardown must reclaim both synchronization pools!");
+    }
 
     static void RecordingPayloadOutlivesCpuSources()
     {
@@ -553,6 +661,8 @@ struct ResourceSubmissionTestProbe
 
 void RunResourceSubmissionTests()
 {
+    ResourceSubmissionTestProbe::SynchronizationPublicationRollback();
+    ResourceSubmissionTestProbe::ConsumerCompletionRecyclesBothAllocators();
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
     ResourceSubmissionTestProbe::RenderGraphUsesCallerContext();
 #endif

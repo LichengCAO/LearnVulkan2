@@ -2094,6 +2094,14 @@ auto main(int argc, char** argv) -> int
 			return EXIT_SUCCESS;
 		}
 		RunCreateInfoFinalizeTests();
+		if (argc == 2 && std::string_view(argv[1]) == "--shared-caches")
+		{
+			RunResourceSubmissionTests();
+			RunDescriptorPoolTests();
+			RunSamplerCreationTests();
+			std::cout << "Shared cache tests passed." << std::endl;
+			return EXIT_SUCCESS;
+		}
 		RunHostCreateInfoFinalizeTests();
 		RunRenderPassFinalizeTests();
 		RunCommandBufferTests();

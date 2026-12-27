@@ -7,6 +7,74 @@ object before releasing parent dependencies. This ownership does not insert
 synchronization or wait for GPU work. Native render passes and framebuffers
 instead belong solely to the Device's private render-target cache.
 
+## Shared cache synchronization
+
+After Device initialization, serialize each externally synchronized cache
+with **all** its users, including hits, publication, rollback, release probes
+and teardown. Different keys or output objects can still share one allocator.
+Calls with disjoint state can run concurrently, for example sampler and
+descriptor layout creation. Keep inputs stable, exclude conflicting accesses
+to the same wrapper and account for aliases of native handles. Reading a
+finalized description concurrently does not synchronize the caches it selects.
+
+| Entry point | State to coordinate |
+| --- | --- |
+| `GetOrCreateSampler` | Device sampler map only. |
+| `GetOrCreateDescriptorSetLayout` | Device descriptor set layout cache only. |
+| `GetOrCreatePipelineLayout` | Pipeline layout cache plus descriptor set layout cache for every child, including empty layouts at sparse indices, even on an outer hit. |
+| `_GetOrCreateShaderModule` and `ShaderDetail::CreateStages` | One Device module cache shared by all shader stages and Program types. |
+| `CreateComputeShaderProgram`, `CreateGraphicsShaderProgram`, `CreateRayTracingShaderProgram` | Module and both layout caches plus the corresponding pipeline path below. Include temporary Program destruction on failure. |
+| `CreateGraphicsPipeline`, `CreateComputePipeline`, `CreateRayTracingPipeline` | Each uses its own Device pipeline cache with null allocation callbacks. All paths coordinate any supplied native `VkPipelineCache` separately. |
+| `GraphicsShaderProgram::GetVkPipeline` | Program-local state and, on a local miss, the Device graphics pipeline cache. Every resolved lookup enters the internally locked render-pass cache. Already acquired module and layout handles need no cache lookup. |
+| `DestroyPipeline` and Program destructors | With null callbacks and a non-null pipeline, probe graphics, then compute, then ray tracing until a match. Serialize every cache reached. |
+| `GetOrCreateRenderPass`, `GetOrCreateFramebuffer` | MyDevice locks both rendering caches with one dedicated mutex, including native creation, publication and teardown. Callers still protect attachment lifetimes. |
+
+The Device allocators above have no internal locking of their own. Destroying
+or clearing Sampler, layout or ShaderModule wrappers accesses no cache.
+Program destruction probes once per non-null stored pipeline. Each probe reads
+the caches without evicting entries. A miss in every cache destroys the native
+pipeline. Non-null allocation callbacks bypass all three caches for creation
+and destruction. Match callbacks and never destroy a borrowed pipeline directly.
+
+For example, a failed ray tracing group handle query destroys a temporary
+Program **inside creation**. Its cleanup can read both graphics and compute
+caches before finding the ray tracing pipeline. Cover these accesses even when
+the output stays empty. The Program does not retain or access the caller's
+`VkPipelineCache` during destruction.
+
+Both `CreatePipelineCache` overloads create independent caller-owned native
+objects. `GetPipelineCacheData` and `DestroyPipelineCache` access that handle
+directly. Coordinate both data reads (size and bytes), output storage and
+destruction with all uses of the same native cache across pipeline families
+and Programs. The RHI adds no lock. `IsPipelineCacheValid` reads a supplied
+header and stable physical device properties only. `GetRayTracingShaderGroupHandles`
+uses the live pipeline directly without reading the Device caches.
+
+`DeviceContext::CommitCommandsToQueue` and `ExecuteCommandsAndWait` reach
+graphics lazy lookup and the slot's [dynamic descriptor pool](descriptor_pool.md#internal-dynamic-pools)
+during serial preparation. Coordinate graphics accesses across contexts and
+direct callers. Built-in recording workers use prepared handles. Compute and
+ray tracing getters read stored handles. Keep Programs and resources alive for
+their uses and synchronize any application callbacks separately.
+
+### Device teardown
+
+First `GetInstance()` initializes the singleton without locking. Serialize
+that first access, Device creation, destruction and recreation against related
+operations. Complete GPU use and release contexts, pools, Programs, externally
+owned native objects and retained resource versions while their dependencies
+are live. A queue lock, cache lock or atomic reference count cannot guarantee
+this lifetime.
+
+`MyDevice::Destroy()` also runs from the initialized Device's destructor. It
+releases the inline executor, descriptor set layout cache, swapchain wrappers
+and Device generation reference, ray tracing, compute and graphics pipelines,
+modules, pipeline layouts, rendering cache, samplers and VMA before destroying
+the native Device. It does not wait for the GPU or drain other owners' pools.
+The rendering cache still takes its mutex. Other cache teardown relies on
+caller exclusion. Old borrowed handles become unusable even if a recreated
+Device returns the same values.
+
 ## Buffer ownership
 
 `Buffer` retains synchronous public `Create(const BufferCreateInfo&)` and its
@@ -672,6 +740,56 @@ during submission. If the native fence wait fails after submission, completion
 or device loss is established before the caller can release temporary resources.
 Exclusive Device teardown releases the fence and pool on their creating Device.
 
+### Submission fences and semaphores
+
+Each `DeviceContext` owns one `SubmissionManager` with its own
+`FenceAllocator` and `SemaphoreAllocator`. The context retains its owning-thread
+rule. Neither allocator has thread affinity or locks. The owner serializes
+submission, completion, failure cleanup and destruction on the entire manager,
+even for different queues. Roles sharing a native queue also share a queue
+state within the manager. Independent managers have separate records and use
+the Device queue locks for native submission. These locks do not protect Host
+records, borrowed synchronization objects or callback captures.
+
+| Path | Access under the manager's exclusion |
+| --- | --- |
+| Construction | Initialize both allocators and map queue roles to native queues. |
+| `Submit` via `SubmitQueue`, `EndFrame`, `PresentSwapchainImage` or `ExecuteCommandsAndWait` | Read and update queue progress, dependency mappings and pending completion records. Allocate binary semaphores for new dependency signals and a fence for a requested Host completion. Rollback can return both kinds of handles. External wait and signal handles are borrowed. |
+| `Wait` or `Poll`, including frame reuse and immediate execution | Completing one submission may reset and recycle fences and return consumed semaphores across **all** queues covered by that completion. Run the corresponding one-shot callbacks. A timeout leaves the fence pending. |
+| RenderGraph failure cleanup | `_DiscardGraphSignal` removes the mapping and clears the pending dependency. It discards an unconsumed signal after a successful drain, otherwise the allocator keeps it until teardown. |
+| Context and manager destruction | Existing idle waits precede completion processing and callbacks. The manager clears dependency mappings and destroys both allocators while the Device is live. |
+
+`CreateOrGetVkFence` and its result overload share the fence table and free
+list. `FreeVkFence` resets completed fences before reuse. Semaphore `Allocate`
+and `Free` share used and free lists. Return only idle, unsignaled semaphores.
+`Discard` destroys an idle allocated semaphore instead of recycling it.
+Allocator `Destroy` and destructors release both available and outstanding
+handles synchronously without waiting. Complete native use first.
+
+If Host bookkeeping fails during allocation, the allocator destroys an
+unpublished native handle. A reused semaphore remains available if tracking
+it fails. The free list grows before native creation so returning a semaphore
+needs no allocation. Completion resets the batch of covered fences before
+removing records or moving callbacks. A failed reset leaves records and
+callbacks pending for a retry after a recoverable error.
+
+Use the same manager for a pending `QueueDependency` chain and for consuming
+a submitted `HostFence`. Exclude conflicting access to either wrapper. A
+dependency must have no pending signal on destruction. Dropping a HostFence
+does not reclaim its submitted fence or callbacks. Releasing unsubmitted
+captures, running callbacks or clearing completed records may release other
+resources. Coordinate those dependencies, including during `StartFrame` and
+context destruction.
+
+`MyDevice::CreateVkFence`, `DestroyVkFence`, `GetFenceStatus`, `WaitForFences`,
+`CreateVkSemaphore` and `DestroyVkSemaphore` forward directly without allocator
+records or locks. Coordinate conflicting native uses through every alias.
+`DestroyVkFence` uses null callbacks, so fences created with custom callbacks
+need matching native destruction. The inline executor's private fence, the
+context's per-slot acquire semaphores and the swapchain images' render-finished
+semaphores are all separate from the manager's allocators. Coordinate acquire,
+present and swapchain recreation with the affected images and semaphores.
+
 ## Sampler ownership
 
 Sampler is a borrowed handle value. Create it through MyDevice's externally
@@ -922,11 +1040,13 @@ explicit `VK_FALSE` and `VK_TRUE` are distinct. The allocators reject other
 chains, including nested ones, and shader group capture/replay handles before
 lookup.
 
-Programs use synchronous creation with a null deferred operation. Keep input
-structures and their backing storage stable through the call. The caches copy
-key data on the CPU and retain no caller pointers. The supplied `VkPipelineCache`
-and ray tracing deferred operation are forwarded on a miss and do not affect
-identity. Only `VK_SUCCESS` publishes a pipeline.
+Use a null deferred operation for synchronous ray tracing creation, as Programs
+do. Keep input structures and backing storage stable through the call. The
+caches copy key data on the CPU and retain no caller pointers. A supplied
+`VkPipelineCache` and deferred operation are forwarded on a miss and do not
+affect identity. Only `VK_SUCCESS` publishes a pipeline. The wrapper has no
+completion path for deferred work and cannot keep native output storage alive
+after returning. Do not pass an operation that could defer creation.
 
 Callers serialize creation, lookup, release probes and teardown for each cache
 they access, and synchronize the supplied `VkPipelineCache` separately.
@@ -944,9 +1064,10 @@ completion. Failures leave the output empty and retryable. Both wrapper types ar
 noncopyable and nonmovable; scope exit or an owning `unique_ptr.reset()` releases
 them.
 
-Graphics creation accesses shader-module, descriptor-layout and pipeline-layout caches, the
-Graphics pipeline cache and, when a default pipeline is materialized, the native
-render-pass cache under the Device's dedicated mutex.
+Graphics creation checks allocator readiness and accesses the module and
+layout caches. With a default render pass it checks the render-target cache
+under its mutex. With automatic vertex input as well, it materializes the
+default pipeline using the native render-pass and graphics pipeline caches.
 `GetVkPipeline(state)` remains lazy and mutates both Program-local PSO state and
 the Device Graphics pipeline cache. Program cleanup consults pipeline caches and
 drops CPU render-pass snapshots; callers serialize those operations with related
@@ -959,9 +1080,9 @@ named host metadata are prepared before publishing the Program. If handle
 retrieval fails after native pipeline creation, that pipeline remains owned by
 the Device cache. A retry is allowed; module handles already cached are reused,
 so identical inputs can also reuse an existing pipeline under its current key.
-Cleanup follows `DestroyPipeline`,
-which probes the Graphics, Compute and RayTracing caches; callers synchronize
-those cache accesses as well as the input `VkPipelineCache` and teardown.
+Cleanup follows `DestroyPipeline`, which probes the Graphics, Compute and
+RayTracing caches. Include these reads in caller synchronization during
+creation rollback as well as normal destruction.
 
 Program state and module/pipeline/layout caches have no internal locks. Independent
 work may proceed when it uses independent shared state. The rendering cache's

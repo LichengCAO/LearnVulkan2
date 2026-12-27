@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <type_traits>
 
@@ -332,25 +333,11 @@ namespace
 			else if constexpr (requires { resource.imageView; })
 			{
 				hash_combine(result, resource.imageView.GetVkImageView());
-				_HashPointer(result, resource.sampler);
 				hash_combine(result, static_cast<std::underlying_type_t<VkImageLayout>>(resource.imageLayout));
 			}
 			else _HashPointer(result, resource);
 		}, info);
 		return result;
-	}
-
-	template<class Items>
-	auto EqualDescriptorItems(const Items& lhs, const Items& rhs) -> bool
-	{
-		return lhs.size() == rhs.size() && std::all_of(lhs.begin(), lhs.end(), [&](const auto& item) -> bool
-		{
-			return std::any_of(rhs.begin(), rhs.end(), [&](const auto& other) -> bool
-			{
-				return item.binding == other.binding && item.arrayElement == other.arrayElement &&
-					item.resource == other.resource;
-			});
-		});
 	}
 }
 
@@ -428,9 +415,18 @@ namespace VulkanDetail
 {
 struct DynamicDescriptorPool::Impl
 {
+	struct Binding
+	{
+		uint32_t binding;
+		uint32_t arrayElement;
+		DescriptorSetDesc::DescriptorBindingInfo resource;
+		// A supplied empty wrapper must still undergo combined-binding validation.
+		std::optional<VkSampler> sampler;
+		auto operator==(const Binding&) const -> bool = default;
+	};
 	struct Entry
 	{
-		DescriptorSetDesc description;
+		std::vector<Binding> bindings;
 		VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 	};
 	DescriptorPoolPages pages;
@@ -464,48 +460,56 @@ void DynamicDescriptorPool::Destroy()
 	m_impl.reset();
 }
 
-auto DynamicDescriptorPool::_HashDescriptorSetDesc(const DescriptorSetDesc& inDesc) const -> size_t
-{
-	std::vector<const DescriptorSetDesc::Item*> sorted;
-	sorted.reserve(inDesc.m_items.size());
-	for (const auto& item : inDesc.m_items) sorted.push_back(&item);
-	std::sort(sorted.begin(), sorted.end(), [](const auto* lhs, const auto* rhs) -> bool
-	{
-		return lhs->binding != rhs->binding ? lhs->binding < rhs->binding : lhs->arrayElement < rhs->arrayElement;
-	});
-	size_t hash = 0;
-	hash_combine(hash, sorted.size());
-	for (const auto* item : sorted)
-	{
-		hash_combine(hash, item->binding);
-		hash_combine(hash, item->arrayElement);
-		hash_combine(hash, item->resource.index());
-		hash_combine(hash, HashDescriptorBinding(item->resource));
-	}
-	return hash;
-}
-
 auto DynamicDescriptorPool::GetOrAllocateTransient(const DescriptorSetLayout& inLayout,
 	const DescriptorSetDesc& inDesc) -> VkDescriptorSet
 {
 	CHECK_TRUE(m_impl, "Dynamic descriptor pool must be created before allocation!");
 	CHECK_TRUE(inLayout.m_vkDescriptorSetLayout != VK_NULL_HANDLE, "Dynamic descriptor allocation requires a created layout!");
-	const size_t hash = _HashDescriptorSetDesc(inDesc);
+	std::vector<Impl::Binding> bindings;
+	bindings.reserve(inDesc.m_items.size());
+	for (const auto& item : inDesc.m_items)
+	{
+		// A Sampler wrapper can be reassigned as soon as preparation finishes.
+		// Keep its borrowed native value for both hashing and full comparison.
+		auto& key = bindings.emplace_back(Impl::Binding{item.binding, item.arrayElement, item.resource});
+		auto* sampler = std::get_if<const Sampler*>(&key.resource);
+		if (auto* image = std::get_if<DescriptorSetDesc::ImageBinding>(&key.resource))
+			sampler = &image->sampler;
+		if (sampler && *sampler)
+		{
+			key.sampler = (*sampler)->GetVkSampler();
+			*sampler = nullptr;
+		}
+	}
+	std::sort(bindings.begin(), bindings.end(), [](const auto& lhs, const auto& rhs) -> bool
+	{
+		return lhs.binding != rhs.binding ? lhs.binding < rhs.binding : lhs.arrayElement < rhs.arrayElement;
+	});
+	size_t hash = 0;
+	hash_combine(hash, bindings.size());
+	for (const auto& item : bindings)
+	{
+		hash_combine(hash, item.binding);
+		hash_combine(hash, item.arrayElement);
+		hash_combine(hash, item.resource.index());
+		hash_combine(hash, HashDescriptorBinding(item.resource));
+		hash_combine(hash, item.sampler.has_value());
+		if (item.sampler) hash_combine(hash, *item.sampler);
+	}
 	const auto layout = inLayout.m_vkDescriptorSetLayout;
 	if (const auto layouts = m_impl->cache.find(layout); layouts != m_impl->cache.end())
 		if (const auto bucket = layouts->second.find(hash); bucket != layouts->second.end())
 			for (const auto& entry : bucket->second)
-				if (EqualDescriptorItems(entry.description.m_items, inDesc.m_items)) return entry.descriptorSet;
+				if (entry.bindings == bindings) return entry.descriptorSet;
 
 	const auto requirements = DescriptorRequirements(inLayout.m_descriptorBindings);
 	DescriptorWriteBundle bundle;
 	_ValidateAndBuildWrites(VK_NULL_HANDLE, inLayout.m_descriptorBindings, inDesc.m_items, bundle);
-	DescriptorSetDesc retainedDescription = inDesc;
 	const auto allocation = m_impl->pages.Allocate(layout, requirements);
 	WriteDescriptors(allocation.descriptorSet, bundle);
 	// Once allocated, unpublished sets also belong to the pages until Reset.
 	// No failure path here may individually free a dynamic descriptor set.
-	m_impl->cache[layout][hash].push_back({ std::move(retainedDescription), allocation.descriptorSet });
+	m_impl->cache[layout][hash].push_back({ std::move(bindings), allocation.descriptorSet });
 	return allocation.descriptorSet;
 }
 }

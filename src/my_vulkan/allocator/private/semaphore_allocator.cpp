@@ -19,21 +19,38 @@ auto SemaphoreAllocator::Allocate()->VkSemaphore
 	CHECK_TRUE(m_created, "Semaphore allocator is not created!");
 
 	VkSemaphore semaphore = VK_NULL_HANDLE;
-	if (!m_freeList.empty())
+	const bool reuse = !m_freeList.empty();
+	if (reuse)
 	{
 		semaphore = m_freeList.back();
-		m_freeList.pop_back();
 	}
 	else
 	{
+		// Reserve space for every owned handle so retirement and rollback
+		// can return semaphores without allocating.
+		const size_t capacity = m_freeList.capacity();
+		if (m_usedList.size() == capacity)
+		{
+			const size_t limit = m_freeList.max_size();
+			CHECK_TRUE(capacity < limit, "Too many semaphores!");
+			m_freeList.reserve(capacity > (limit - 1) / 2 ? limit : 2 * capacity + 1);
+		}
 		VkSemaphoreCreateInfo createInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
 		VK_CHECK(
 			vkCreateSemaphore(m_vkDevice, &createInfo, nullptr, &semaphore),
 			"Failed to create semaphore!");
 	}
 
-	const auto [iter, inserted] = m_usedList.emplace(semaphore);
-	CHECK_TRUE(inserted, "Semaphore is already allocated!");
+	try
+	{
+		CHECK_TRUE(m_usedList.emplace(semaphore).second, "Semaphore is already allocated!");
+	}
+	catch (...)
+	{
+		if (!reuse) vkDestroySemaphore(m_vkDevice, semaphore, nullptr);
+		throw;
+	}
+	if (reuse) m_freeList.pop_back();
 
 	return semaphore;
 }

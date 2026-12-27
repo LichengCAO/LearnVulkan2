@@ -104,6 +104,24 @@ of that resource and its allocator as well. A lock for one pool does not protect
 other shared dependency state. Device teardown requires exclusion from all
 related pool and resource operations, and the Device must outlive them.
 
+Each user or dynamic pool owns separate `DescriptorPoolPages`. The same
+caller exclusion covers page creation, allocation and growth, availability
+changes on exhaustion or Free, reset and destruction. Pages have no lock or
+Device-wide registration. Writes use the supplied layout and resource handles
+without looking up Device layout or sampler caches. Releasing the final
+retained view can destroy the native view, its image and VMA allocation or
+drop a swapchain generation. Coordinate the latter with swapchain operations
+as described under [image ownership](resource_lifetimes.md#image-values-and-resource-versions).
+
+The raw MyDevice `CreateDescriptorSetLayout` and `DestroyDescriptorSetLayout`
+functions bypass the layout cache. `CreateDescriptorPool`, `AllocateDescriptorSet`,
+`FreeDescriptorSet`, `ResetDescriptorPool`, `DestroyDescriptorPool` and
+`UpdateDescriptorSets` forward to Vulkan without locks or allocation records.
+For raw resources, serialize pool operations per native pool and coordinate
+conflicting set accesses through all aliases, including descriptor writes,
+copies, Free and whole-pool recycling. Never use raw destruction or recycling
+to reclaim an object owned by a cache or managed pool.
+
 ## Internal dynamic pools
 
 `VulkanDetail::DynamicDescriptorPool` is an internal, exclusively accessed cache
@@ -114,6 +132,20 @@ freed through the user pool. It never frees a single native set. Its owner
 completes recording and GPU use before `Reset()` or `Destroy()`; either operation invalidates
 all previously borrowed sets. A failed partial reset makes the pool unusable
 until destruction and recreation.
+
+Dynamic entries retain binding snapshots, including image views. Standalone
+and combined image samplers use the borrowed `VkSampler` value in both the
+hash and the full comparison. After preparation, reassigning a wrapper cannot
+change an existing key. Preparing another request reads its current handle
+without consulting the Device sampler cache. Buffer, buffer-view and
+acceleration structure bindings still use wrapper identity. Avoid reusing
+those addresses for other resources while their entries can be reused.
+
+Reset clears the cache before resetting native pages, so even a failed reset can release those
+views. Destroy reclaims pages before dropping descriptions. Both paths share
+the dependency requirements above. Serial preparation owns this cache for the
+slot. Recording workers only consume prepared handles. Slot reuse via
+`DeviceContext::StartFrame` waits for completion before reset.
 
 User-pool `Allocate()` creates an independent allocation for explicit `Free()`.
 Dynamic-pool `GetOrAllocateTransient()` may reuse a cached allocation and returns
