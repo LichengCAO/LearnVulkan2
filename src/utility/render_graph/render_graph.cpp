@@ -75,11 +75,6 @@ namespace
 		}
 	}
 
-	auto _GetImageSubresourceIndex(uint32_t inMipLevel, uint32_t inArrayLayer, uint32_t inMipLevelCount)->uint32_t
-	{
-		return inArrayLayer * inMipLevelCount + inMipLevel;
-	}
-
 }
 
 auto RenderGraph::_GetQueueType(PassType inType) -> QueueType
@@ -373,10 +368,12 @@ auto RenderGraph::BuildResult::GetBarrierMasks(const BarrierPlan& inPlan,
 	};
 	const AccessState src = getState(inPlan.before);
 	const AccessState dst = getState(inPlan.after);
+	const VkImageLayout oldLayout = inPlan.oldLayout.value_or(src.layout);
 	const HazardType hazard = !entering && !src.writes ? HazardType::WAR : (dst.writes ? HazardType::WAW : HazardType::RAW);
-	const bool memory = inPlan.external || _NeedsMemoryDependency(hazard, src.layout, dst.layout);
-	return { _ToStageFlags(src.stage), _ToStageFlags(dst.stage),
-		_ToAccessFlags(memory ? src.access : 0), _ToAccessFlags(memory ? dst.access : 0), src.layout, dst.layout };
+	const bool memory = inPlan.external || _NeedsMemoryDependency(hazard, oldLayout, dst.layout);
+	return { _ToStageFlags(src.stage | inPlan.extraSrcStage), _ToStageFlags(dst.stage | inPlan.extraDstStage),
+		_ToAccessFlags((memory ? src.access : 0) | inPlan.extraSrcAccess),
+		_ToAccessFlags((memory ? dst.access : 0) | inPlan.extraDstAccess), oldLayout, dst.layout };
 }
 
 auto RenderGraph::_NeedsMemoryDependency(HazardType inHazard, VkImageLayout inOldLayout, VkImageLayout inNewLayout) -> bool
@@ -2075,17 +2072,10 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 		uint32_t passOrder = INVALID_INDEX;
 	};
 
-	struct ImageState
+	struct ScheduledImageAccess
 	{
-		std::optional<BuildContext::ImageUsageRef> lastWriter;
-		std::vector<BuildContext::ImageUsageRef> pendingReaders;
-	};
-
-	struct ImageLogicalInfo
-	{
-		std::optional<BuildContext::ImageUsageRef> firstWriter;
-		PassIndex firstUse = INVALID_INDEX;
-		PassIndex lastUse = INVALID_INDEX;
+		PassIndex pass;
+		AccessState state;
 	};
 
 	struct BufferState
@@ -2165,27 +2155,6 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 		targetGroup->prologueBarriers.push_back(inPlan);
 	};
 
-	auto funcEmitInitialImageBarrier = [&](ImageIndex inImageIndex, const BuildContext::ImageUsageRef& inFirstUse)
-	{
-		BarrierPlan plan;
-		plan.resourceType = ResourceType::IMAGE;
-		plan.image = inImageIndex;
-		plan.subresourceRange = inFirstUse.subresourceRange;
-		plan.after = inFirstUse.pass;
-		funcEmitBarrier(plan);
-	};
-
-	auto funcEmitImageBarrier = [&](ImageIndex inImageIndex, const BuildContext::ImageUsageRef& inBefore, const BuildContext::ImageUsageRef& inAfter)
-	{
-		BarrierPlan plan;
-		plan.resourceType = ResourceType::IMAGE;
-		plan.image = inImageIndex;
-		plan.subresourceRange = inBefore.subresourceRange.Intersect(inAfter.subresourceRange);
-		plan.before = inBefore.pass;
-		plan.after = inAfter.pass;
-		funcEmitBarrier(plan);
-	};
-
 	auto funcEmitBufferBarrier = [&](BufferIndex inBufferIndex, const BuildContext::BufferUsageRef& inBefore, const BuildContext::BufferUsageRef& inAfter)
 	{
 		BarrierPlan plan;
@@ -2196,56 +2165,157 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 		funcEmitBarrier(plan);
 	};
 
-	auto funcIsAttachmentUsage = [](ResourceUsageType inType)->bool
-	{
-		return inType == ResourceUsageType::COLOR_ATTACHMENT ||
-			inType == ResourceUsageType::DEPTH_STENCIL_ATTACHMENT ||
-			inType == ResourceUsageType::RESOLVE_ATTACHMENT;
-	};
-
-	std::vector<std::vector<ImageLogicalInfo>> imageLogicalInfos(inContext.imageInfos.size());
 	std::vector<BufferLogicalInfo> bufferLogicalInfos(inContext.bufferInfos.size());
 
+	std::vector<ScheduledImageAccess> imageAccesses;
+	std::vector<PassIndex> sources;
 	for (ImageIndex imageIndex = 0; imageIndex < inContext.imageInfos.size(); ++imageIndex)
 	{
 		const ImageSubresourceRange imageRange = inContext.imageInfos[imageIndex].GetWholeSubresourceRange();
-		const uint32_t subresourceCount = imageRange.levelCount * imageRange.layerCount;
-		imageLogicalInfos[imageIndex].resize(subresourceCount);
+		const bool external = inContext.imageInfos[imageIndex].m_external;
+		auto& usages = inContext.images[imageIndex].usages;
+		std::sort(usages.begin(), usages.end(), [&](const auto& inLeft, const auto& inRight) -> bool
+		{
+			return passToGroup[inLeft.pass].passOrder < passToGroup[inRight.pass].passOrder;
+		});
+		for (const auto& usage : usages)
+		{
+			CHECK_TRUE(passToGroup[usage.pass].group != nullptr, "Render graph image usage pass is not scheduled!");
+			_ToStageFlags(usage.stage);
+		}
 
 		_ForEachImageSubresource(imageRange, [&](uint32_t inMipLevel, uint32_t inArrayLayer)
 		{
-			const uint32_t subresourceIndex = _GetImageSubresourceIndex(inMipLevel, inArrayLayer, imageRange.levelCount);
-			ImageLogicalInfo& info = imageLogicalInfos[imageIndex][subresourceIndex];
-			const ImageSubresourceRange subresourceRange(inMipLevel, inArrayLayer);
-			uint32_t firstOrder = INVALID_INDEX;
-			uint32_t lastOrder = 0;
-			uint32_t firstWriterOrder = INVALID_INDEX;
+			const ImageSubresourceRange cell(inMipLevel, inArrayLayer);
+			imageAccesses.clear();
 
-			for (const BuildContext::ImageUsageRef& ref : inContext.images[imageIndex].usages)
+			for (const auto& usage : usages)
 			{
-				if (!ref.subresourceRange.Overlap(subresourceRange))
+				if (!usage.subresourceRange.Overlap(cell))
 				{
 					continue;
 				}
+				if (imageAccesses.empty() || imageAccesses.back().pass != usage.pass)
+				{
+					AccessState state;
+					state.layout = usage.layout;
+					imageAccesses.push_back({usage.pass, state});
+				}
 
-				const uint32_t order = passToGroup[ref.pass].passOrder;
-				CHECK_TRUE(order != INVALID_INDEX, "Render graph image usage pass is not scheduled!");
-				if (order < firstOrder)
+				AccessState& state = imageAccesses.back().state;
+				CHECK_TRUE(state.layout == usage.layout, "Render graph image has multiple layouts in the same pass!");
+				state.stage |= usage.stage;
+				state.access |= usage.access;
+				state.writes |= usage.writes;
+			}
+
+			BarrierPlan cellPlan;
+			cellPlan.image = imageIndex;
+			cellPlan.subresourceRange = cell;
+			VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+			const ScheduledImageAccess* lastWriter = nullptr;
+			size_t firstReaderIndex = 0;
+
+			for (size_t index = 0; index < imageAccesses.size(); ++index)
+			{
+				const auto& [pass, state] = imageAccesses[index];
+				const bool entering = index == 0;
+				const bool changesLayout = layout != state.layout;
+				cellPlan.after = pass;
+
+				// The layout transition writes the cell. Its destination scope covers
+				// all same-queue readers that can observe that transition before a write.
+				auto funcCoverReaders = [&](BarrierPlan& inoutPlan)
 				{
-					info.firstUse = ref.pass;
-					firstOrder = order;
-				}
-				if (order >= lastOrder)
+					if (state.writes)
+					{
+						return;
+					}
+					for (size_t next = index + 1; next < imageAccesses.size(); ++next)
+					{
+						const auto& [readerPass, readerState] = imageAccesses[next];
+						if (readerState.writes || readerState.layout != state.layout ||
+							inContext.passes[readerPass].queue != inContext.passes[pass].queue)
+						{
+							break;
+						}
+						inoutPlan.extraDstStage |= readerState.stage;
+						inoutPlan.extraDstAccess |= readerState.access;
+					}
+				};
+
+				if (entering)
 				{
-					info.lastUse = ref.pass;
-					lastOrder = order;
+					CHECK_TRUE(external || state.writes, "Internal render graph image cannot be read before it is written!");
+					// Initialize every attachment cell explicitly so an attachment view
+					// can use one initial layout even when only some cells had earlier uses.
+					BarrierPlan plan = cellPlan;
+					plan.external = external;
+					funcCoverReaders(plan);
+					funcEmitBarrier(plan);
 				}
-				if (ref.writes && order < firstWriterOrder)
+				else
 				{
-					info.firstWriter = ref;
-					info.firstWriter->subresourceRange = subresourceRange;
-					firstWriterOrder = order;
+					sources.clear();
+					if (lastWriter != nullptr)
+					{
+						sources.push_back(lastWriter->pass);
+					}
+					if (state.writes || changesLayout)
+					{
+						for (size_t reader = firstReaderIndex; reader < index; ++reader)
+						{
+							sources.push_back(imageAccesses[reader].pass);
+						}
+					}
+
+					if (changesLayout)
+					{
+						const PassIndex previousUse = imageAccesses[index - 1].pass;
+						const auto source = std::find(sources.begin(), sources.end(), previousUse);
+						CHECK_TRUE(source != sources.end(), "Render graph layout transition source is missing!");
+						std::iter_swap(sources.begin(), source);
+					}
+					bool transition = changesLayout;
+					for (PassIndex source : sources)
+					{
+						BarrierPlan plan = cellPlan;
+						plan.before = source;
+						plan.oldLayout = transition ? layout : state.layout;
+						if (transition)
+						{
+							funcCoverReaders(plan);
+						}
+						funcEmitBarrier(plan);
+						transition = false;
+					}
 				}
+
+				layout = state.layout;
+				if (state.writes)
+				{
+					lastWriter = &imageAccesses[index];
+					firstReaderIndex = index + 1;
+				}
+			}
+
+			if (external && !imageAccesses.empty())
+			{
+				const PassIndex lastUse = imageAccesses.back().pass;
+				BarrierPlan plan = cellPlan;
+				plan.before = lastUse;
+				plan.after = INVALID_INDEX;
+				plan.external = true;
+				if (lastWriter != nullptr)
+				{
+					plan.extraSrcStage = lastWriter->state.stage;
+					plan.extraSrcAccess = lastWriter->state.access;
+				}
+				for (size_t reader = firstReaderIndex; reader < imageAccesses.size(); ++reader)
+				{
+					plan.extraSrcStage |= imageAccesses[reader].state.stage;
+				}
+				passToGroup[lastUse].group->epilogueBarriers.push_back(plan);
 			}
 		});
 	}
@@ -2278,110 +2348,11 @@ void RenderGraph::_BuildScheduledResourceBarriers(BuildContext& inContext, Build
 		}
 	}
 
-	std::vector<std::vector<ImageState>> imageStates(inContext.imageInfos.size());
 	std::vector<BufferState> bufferStates(inContext.bufferInfos.size());
-
-	for (ImageIndex imageIndex = 0; imageIndex < inContext.imageInfos.size(); ++imageIndex)
-	{
-		const ImageSubresourceRange imageRange = inContext.imageInfos[imageIndex].GetWholeSubresourceRange();
-		imageStates[imageIndex].resize(imageRange.levelCount * imageRange.layerCount);
-	}
 
 	auto funcVisitPass = [&](PassIndex inPassIndex)
 	{
 		const PassRecord& pass = inContext.passes[inPassIndex];
-
-		// Validate active stages even if this usage needs no barrier by itself.
-		for (const ImageUsage& usage : pass.imageUsages)
-		{
-			_ToStageFlags(usage.stage);
-			const ImageIndex imageIndex = usage.imageIndex;
-			CHECK_TRUE(imageIndex < imageStates.size(), "Invalid render graph image index!");
-			const bool hasExternalInitialState = inContext.imageInfos[imageIndex].m_external;
-			const ImageSubresourceRange imageRange = inContext.imageInfos[imageIndex].GetWholeSubresourceRange();
-
-			_ForEachImageSubresource(usage.subresourceRange, [&](uint32_t inMipLevel, uint32_t inArrayLayer)
-			{
-				const uint32_t subresourceIndex = _GetImageSubresourceIndex(inMipLevel, inArrayLayer, imageRange.levelCount);
-				CHECK_TRUE(subresourceIndex < imageStates[imageIndex].size(), "Render graph image subresource state is missing!");
-				CHECK_TRUE(subresourceIndex < imageLogicalInfos[imageIndex].size(), "Render graph image subresource logical info is missing!");
-
-				ImageState& state = imageStates[imageIndex][subresourceIndex];
-				const ImageLogicalInfo& info = imageLogicalInfos[imageIndex][subresourceIndex];
-				ImageUsage cellUsage = usage;
-				cellUsage.subresourceRange = ImageSubresourceRange(inMipLevel, inArrayLayer);
-				const BuildContext::ImageUsageRef ref{ inPassIndex, cellUsage };
-
-				if (ref.pass == info.firstUse && hasExternalInitialState)
-				{
-					BarrierPlan plan;
-					plan.resourceType = ResourceType::IMAGE;
-					plan.image = imageIndex;
-					plan.subresourceRange = ref.subresourceRange;
-					plan.after = ref.pass;
-					plan.external = true;
-					passToGroup[ref.pass].group->prologueBarriers.push_back(plan);
-				}
-
-				if (!state.lastWriter.has_value() &&
-					!hasExternalInitialState &&
-					ref.writes &&
-					!funcIsAttachmentUsage(ref.type))
-				{
-					funcEmitInitialImageBarrier(imageIndex, ref);
-				}
-
-				if (ref.reads)
-				{
-					if (state.lastWriter.has_value() && state.lastWriter->pass != ref.pass)
-					{
-						funcEmitImageBarrier(imageIndex, state.lastWriter.value(), ref);
-					}
-					else if (!hasExternalInitialState && info.firstWriter.has_value() && info.firstWriter->pass != ref.pass)
-					{
-						funcEmitImageBarrier(imageIndex, info.firstWriter.value(), ref);
-					}
-					else if (hasExternalInitialState)
-					{
-						state.pendingReaders.push_back(ref);
-					}
-				}
-
-				if (ref.writes)
-				{
-					if (state.lastWriter.has_value() && !ref.reads && state.lastWriter->pass != ref.pass)
-					{
-						funcEmitImageBarrier(imageIndex, state.lastWriter.value(), ref);
-					}
-
-					for (const BuildContext::ImageUsageRef& reader : state.pendingReaders)
-					{
-						if (reader.pass != ref.pass)
-						{
-							funcEmitImageBarrier(imageIndex, reader, ref);
-						}
-					}
-
-					state.pendingReaders.clear();
-					state.lastWriter = ref;
-				}
-				else if (ref.reads && state.lastWriter.has_value())
-				{
-					state.pendingReaders.push_back(ref);
-				}
-
-				if (ref.pass == info.lastUse && inContext.imageInfos[imageIndex].m_external)
-				{
-					BarrierPlan plan;
-					plan.resourceType = ResourceType::IMAGE;
-					plan.image = imageIndex;
-					plan.subresourceRange = ref.subresourceRange;
-					plan.before = ref.pass;
-					plan.external = true;
-					passToGroup[ref.pass].group->epilogueBarriers.push_back(plan);
-				}
-			});
-		}
 
 		for (const BufferUsage& usage : pass.bufferUsages)
 		{

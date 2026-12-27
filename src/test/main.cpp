@@ -110,6 +110,33 @@ struct RenderGraphTestProbe
 		return {};
 	}
 
+	static auto ReplayImagePrologueBarriers(
+		const RenderGraph::BuildResult& inPlan,
+		const RenderGraph::SubmitBatch::PassGroupPlan& inGroup,
+		RenderGraph::ImageIndex inImage,
+		const RenderGraph::ImageSubresourceRange& inRange,
+		VkImageLayout& inoutLayout) -> std::vector<RenderGraph::BarrierMasks>
+	{
+		std::vector<RenderGraph::BarrierMasks> scopes;
+		bool transitioned = false;
+		for (const auto& barrier : inGroup.prologueBarriers)
+		{
+			if (barrier.image != inImage || !barrier.subresourceRange.Overlap(inRange))
+				continue;
+			CHECK_TRUE(barrier.subresourceRange == inRange, "Barrier must target the used mip and array layer!");
+			const auto masks = inPlan.GetBarrierMasks(barrier);
+			if (masks.oldLayout != masks.newLayout)
+			{
+				CHECK_TRUE(!transitioned && masks.oldLayout == inoutLayout,
+					"An image prologue must transition a physical subresource once from its current layout!");
+				inoutLayout = masks.newLayout;
+				transitioned = true;
+			}
+			scopes.push_back(masks);
+		}
+		return scopes;
+	}
+
 	static auto OpaqueGraphicsPreservesRenderPassScope() -> bool
 	{
 		RenderGraph graph;
@@ -737,67 +764,84 @@ namespace
 			"Storage-to-sampled barrier must preserve the precise shader scopes and layout transition!");
 	}
 
-	void TestRenderGraphMultiReaderLayoutBaseline()
+	void TestRenderGraphMultiReaderLayouts()
 	{
 		RenderGraph graph;
 		RenderGraph::ImageInfo image;
 		image.CustomizeMipLevels(2);
+		image.CustomizeArrayLayers(2);
 		image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
 		graph.AddImage("color", image);
 
-		const RenderGraph::ImageSubresourceRange mip1(1, 0);
+		const RenderGraph::ImageSubresourceRange cell(1, 1);
+		constexpr auto writeStage = VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+		constexpr VkPipelineStageFlags readStages =
+			VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 		RenderGraph::GraphicsPassInfo writer;
-		writer.AddStorageImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, mip1);
+		writer.SetNeverCull();
+		writer.AddStorageImage("color", VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT, cell);
 		graph.AddPass("write", writer);
 
-		RenderGraph::GraphicsPassInfo reader;
-		reader.SetNeverCull();
-		reader.AddSampledImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, mip1);
-		graph.AddPass("read", reader);
-		graph.AddPass("read_again", reader);
+		RenderGraph::GraphicsPassInfo vertexReader;
+		vertexReader.SetNeverCull();
+		vertexReader.AddSampledImage("color", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, cell);
+		graph.AddPass("read_vertex", vertexReader);
+		RenderGraph::GraphicsPassInfo fragmentReader;
+		fragmentReader.SetNeverCull();
+		fragmentReader.AddSampledImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, cell);
+		graph.AddPass("read_fragment", fragmentReader);
+		graph.AddExtraPassDependency("read_vertex", "read_fragment");
+		graph.AddPass("overwrite", writer);
 
 		const auto& plan = graph.Build();
 		const auto color = plan.GetImageIndex("color");
-		const auto writerIndex = plan.GetPassIndex("write");
+		const std::vector expectedPasses{
+			plan.GetPassIndex("write"), plan.GetPassIndex("read_vertex"),
+			plan.GetPassIndex("read_fragment"), plan.GetPassIndex("overwrite")
+		};
+		const std::vector<VkImageLayout> expectedLayouts{
+			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL
+		};
 		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-		bool writerScheduled = false;
-		uint32_t readersScheduled = 0;
+		size_t passCount = 0;
 		for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
 		{
 			for (const auto& group : plan.GetSubmitBatch(i).graphicsGroups)
 			{
+				CHECK_TRUE(group.passes.size() == 1 && group.passes.front() == expectedPasses.at(passCount),
+					"Both readers must run between the initial write and overwrite!");
 				for (const auto& barrier : group.prologueBarriers)
 				{
-					if (barrier.image != color)
-						continue;
-					CHECK_TRUE(barrier.subresourceRange == mip1, "The barrier must target only mip 1!");
-					const auto masks = plan.GetBarrierMasks(barrier);
-					if (masks.oldLayout != layout)
-					{
-						CHECK_TRUE(readersScheduled > 0, "The writer and first reader must transition from the current layout!");
-						std::cout << "[RenderGraph baseline] Multi-reader layout mismatch at "
-							<< plan.GetPass(barrier.after).name << " (mip 1, previously planned " << layout
-							<< ", barrier old layout " << masks.oldLayout << ").\n";
-					}
-					layout = masks.newLayout;
+					CHECK_TRUE(barrier.image != color || barrier.subresourceRange == cell,
+						"Other mips and layers must stay untouched!");
 				}
-				for (const auto pass : group.passes)
+				const auto scopes = RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, group, color, cell, layout);
+				CHECK_TRUE(layout == expectedLayouts.at(passCount), "Each pass must see the layout its image usage requires!");
+				if (passCount == 1)
 				{
-					if (pass == writerIndex)
+					const auto transition = std::find_if(scopes.begin(), scopes.end(), [](const auto& masks) -> bool
 					{
-						CHECK_TRUE(layout == VK_IMAGE_LAYOUT_GENERAL, "Storage write must start in GENERAL!");
-						writerScheduled = true;
-					}
-					else
-					{
-						CHECK_TRUE(writerScheduled && layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-							"Sampled reads must follow the writer in SHADER_READ_ONLY_OPTIMAL!");
-						++readersScheduled;
-					}
+						return masks.oldLayout != masks.newLayout;
+					});
+					CHECK_TRUE(transition != scopes.end() &&
+						(transition->srcStageMask & writeStage) != 0 &&
+						(transition->srcAccessMask & VK_ACCESS_SHADER_WRITE_BIT) != 0 &&
+						(transition->dstStageMask & readStages) == readStages &&
+						(transition->dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0,
+						"The sampled layout transition and preceding write must be visible to both reader stages!");
 				}
+				if (passCount == 3)
+				{
+					VkPipelineStageFlags sourceStages = 0;
+					for (const auto& masks : scopes)
+						sourceStages |= masks.srcStageMask;
+					CHECK_TRUE((sourceStages & readStages) == readStages, "The overwrite must wait for both reader stages!");
+				}
+				++passCount;
 			}
 		}
-		CHECK_TRUE(readersScheduled == 2, "Both sampled readers must be scheduled!");
+		CHECK_TRUE(passCount == expectedPasses.size(), "All four image passes must be scheduled!");
 	}
 
 	void TestRenderGraphRemainingImageSubresources()
@@ -1021,6 +1065,46 @@ namespace
 			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		CHECK_TRUE(leave.oldLayout == VK_IMAGE_LAYOUT_GENERAL && leave.newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
 			leave.dstStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT && leave.dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT);
+	}
+
+	void TestRenderGraphExternalImageReaderScopes()
+	{
+		RenderGraph graph;
+		RenderGraph::ImageInfo image;
+		image.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+		image.AddUsage(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+		graph.AddImage("input", image);
+
+		RenderGraph::GraphicsPassInfo vertex;
+		vertex.AddSampledImage("input", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+		vertex.AddSampledImage("input", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+		graph.AddPass("read_vertex", vertex);
+		RenderGraph::GraphicsPassInfo fragment;
+		fragment.AddSampledImage("input", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+		graph.AddPass("read_fragment", fragment);
+
+		const auto& plan = graph.Build();
+		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
+		CHECK_TRUE(groups.size() == 2, "Both external image readers must be scheduled!");
+		CHECK_TRUE(groups.front().prologueBarriers.size() == 1 && groups.back().epilogueBarriers.size() == 1,
+			"Duplicate reads of one subresource must still have a single entering and leaving transition!");
+		constexpr VkPipelineStageFlags readStages =
+			VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		const auto enter = plan.GetBarrierMasks(groups.front().prologueBarriers.front(),
+			VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		CHECK_TRUE(enter.oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+			enter.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+			enter.srcStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT && enter.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT &&
+			(enter.dstStageMask & readStages) == readStages && (enter.dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0,
+			"The external transfer write must be visible to both reader stages after one transition!");
+
+		const auto leave = plan.GetBarrierMasks(groups.back().epilogueBarriers.front(),
+			VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		CHECK_TRUE(leave.oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+			leave.newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+			(leave.srcStageMask & readStages) == readStages && leave.dstStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+			leave.dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT,
+			"The leaving transition must wait for both readers of the physical subresource!");
 	}
 
 	void TestRenderGraphWriteAfterRead()
@@ -1899,7 +1983,7 @@ namespace
 		graph.AddPass("read_b", readB);
 
 		graph.AddExtraPassDependency("read_a", "write_b");
-		graph.Build();
+		const auto& plan = graph.Build();
 
 		CHECK_TRUE(
 			RenderGraphTestProbe::GetBuiltImageIndex(graph, "scratch_a") ==
@@ -1919,6 +2003,22 @@ namespace
 			RenderGraphTestProbe::GetBuiltImageUsageIndex(graph, "write_a", "scratch_a") ==
 			RenderGraphTestProbe::GetBuiltImageIndex(graph, "scratch_a"),
 			"Built image pass should use the physical image index!");
+
+		const auto& groups = plan.GetSubmitBatch(0).computeGroups;
+		CHECK_TRUE(groups.size() == 4, "Both logical images must have a writer and a reader!");
+		const auto physical = plan.GetImageIndex("scratch_a");
+		const RenderGraph::ImageSubresourceRange cell(0, 0);
+		const std::vector<VkImageLayout> expectedLayouts{
+			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+		};
+		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		for (size_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex)
+		{
+			RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups[groupIndex], physical, cell, layout);
+			CHECK_TRUE(layout == expectedLayouts[groupIndex],
+				"Reusing an aliased image must preserve the layout history of its physical subresource!");
+		}
 	}
 
 	void TestInternalImagesWithDifferentDescriptorsDoNotAlias()
@@ -2011,6 +2111,93 @@ namespace
 			CHECK_TRUE(group.passes.size() == 1, "RenderPassInfo boundary should keep every group independent!");
 			CHECK_TRUE(group.subpassCount == 1, "Each independent managed group should have one subpass!");
 		}
+	}
+
+	void CheckManagedRenderPassImageLayoutHistory(bool inLoad)
+	{
+		RenderGraph graph;
+		RenderGraph::ImageInfo image;
+		image.CustomizeArrayLayers(2);
+		graph.AddImage("input", image);
+		image.CustomizeArrayLayers(1);
+		graph.AddImage("output", image);
+
+		const RenderGraph::ImageSubresourceRange cell(0, 0);
+		RenderGraph::AttachmentInfo clear;
+		clear.SetSubresourceRange(cell);
+		clear.SetLoadStoreOperations(VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+		RenderGraph::RenderPassInfo writer;
+		writer.AddColorAttachment(0, "input", clear);
+		graph.AddPass("write", writer);
+
+		RenderGraph::SubpassInfo vertexReader;
+		vertexReader.AddColorAttachment(0, "output");
+		vertexReader.AddSampledImage("input", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, cell);
+		graph.AddPass("read_vertex", vertexReader);
+		RenderGraph::SubpassInfo fragmentReader;
+		fragmentReader.AddColorAttachment(0, "output");
+		fragmentReader.AddSampledImage("input", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, cell);
+		graph.AddPass("read_fragment", fragmentReader);
+		graph.AddExtraPassDependency("read_vertex", "read_fragment");
+
+		const auto finalLoadOp = inLoad ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+		RenderGraph::ImageSubresourceRange finalRange = cell;
+		finalRange.layerCount = inLoad ? 1 : 2;
+		RenderGraph::AttachmentInfo finalAttachment;
+		finalAttachment.SetSubresourceRange(finalRange);
+		finalAttachment.SetLoadStoreOperations(finalLoadOp, VK_ATTACHMENT_STORE_OP_STORE);
+		RenderGraph::RenderPassInfo overwrite;
+		overwrite.AddColorAttachment(0, "input", finalAttachment);
+		overwrite.SetNeverCull();
+		graph.AddPass("overwrite", overwrite);
+
+		const auto& plan = graph.Build();
+		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
+		CHECK_TRUE(groups.size() == 3 && groups.at(1).passes.size() == 2,
+			"Both sampled readers must share a managed render pass prologue!");
+		const auto input = plan.GetImageIndex("input");
+		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups.front(), input, cell, layout);
+		const auto& first = groups.front().renderPassPlan.value().attachments.at(0);
+		CHECK_TRUE(first.image == input && first.initialLayout == layout && first.finalLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			"The first attachment must establish the layout tracked after the render pass!");
+		layout = first.finalLayout;
+
+		const auto scopes = RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups.at(1), input, cell, layout);
+		CHECK_TRUE(layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "The merged readers must share one sampled layout transition!");
+		VkPipelineStageFlags visibleReadStages = 0;
+		for (const auto& masks : scopes)
+		{
+			if ((masks.srcStageMask & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) != 0 &&
+				(masks.srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) != 0 &&
+				(masks.dstAccessMask & VK_ACCESS_SHADER_READ_BIT) != 0)
+			{
+				visibleReadStages |= masks.dstStageMask;
+			}
+		}
+		constexpr VkPipelineStageFlags readStages =
+			VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		CHECK_TRUE((visibleReadStages & readStages) == readStages, "The shared prologue must make the write visible to both subpasses!");
+
+		RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups.back(), input, cell, layout);
+		const auto& last = groups.back().renderPassPlan.value().attachments.at(0);
+		CHECK_TRUE(last.image == input && last.loadOp == finalLoadOp &&
+			last.initialLayout == layout && layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			"The prologue must restore the physical attachment layout before the render pass!");
+		if (!inLoad)
+		{
+			const RenderGraph::ImageSubresourceRange untouched(0, 1);
+			VkImageLayout untouchedLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			RenderGraphTestProbe::ReplayImagePrologueBarriers(plan, groups.back(), input, untouched, untouchedLayout);
+			CHECK_TRUE(untouchedLayout == last.initialLayout,
+				"A newly used array layer must start in the same initial layout as the rest of the attachment!");
+		}
+	}
+
+	void TestManagedRenderPassImageLayoutHistory()
+	{
+		CheckManagedRenderPassImageLayoutHistory(true);
+		CheckManagedRenderPassImageLayoutHistory(false);
 	}
 
 	void TestCompatibleSubpassesMergeAndRepeatedClearSplits()
@@ -2326,11 +2513,12 @@ auto main(int argc, char** argv) -> int
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
 		TestRenderGraphBarrierMasks();
 		TestRenderGraphImageBarrierMasks();
-		TestRenderGraphMultiReaderLayoutBaseline();
+		TestRenderGraphMultiReaderLayouts();
 		TestRenderGraphRemainingImageSubresources();
 		TestRenderGraphImageSubresourceIntervals();
 		TestRenderGraphInvalidImageSubresources();
 		TestRenderGraphExternalImageLayouts();
+		TestRenderGraphExternalImageReaderScopes();
 		TestRenderGraphWriteAfterRead();
 #if defined(VK_EXT_mesh_shader)
 		TestRenderGraphGraphicsStageOrder();
@@ -2363,6 +2551,7 @@ auto main(int argc, char** argv) -> int
 		TestInternalImagesWithDifferentDescriptorsDoNotAlias();
 		TestGraphicsPassIsOpaqueAndPreservesRenderPassScope();
 		TestRenderPassInfoIsAHardGroupBoundary();
+		TestManagedRenderPassImageLayoutHistory();
 		TestCompatibleSubpassesMergeAndRepeatedClearSplits();
 		TestIncompatibleAttachmentRangesRolesAndResourceAccessSplit();
 		TestManagedPlanUsesExactLayersAndPreserveAttachments();

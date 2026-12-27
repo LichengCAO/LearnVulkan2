@@ -138,6 +138,12 @@ private:
 		PassIndex after = INVALID_INDEX;
 		// External barriers use INVALID_INDEX on before/after to mark entering/leaving graph boundaries.
 		bool external = false;
+		// The physical cell's layout can differ from the source pass's layout.
+		std::optional<VkImageLayout> oldLayout;
+		VkPipelineStageFlags2 extraSrcStage = 0;
+		VkAccessFlags2 extraSrcAccess = 0;
+		VkPipelineStageFlags2 extraDstStage = 0;
+		VkAccessFlags2 extraDstAccess = 0;
 	};
 
 	struct BarrierMasks
@@ -319,6 +325,9 @@ private:
 			PassIndex pass = INVALID_INDEX;
 			ImageSubresourceRange subresourceRange;
 			ResourceUsageType type = ResourceUsageType::SAMPLED_IMAGE;
+			VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+			VkPipelineStageFlags2 stage = 0;
+			VkAccessFlags2 access = 0;
 			bool reads = false;
 			bool writes = false;
 			VkAttachmentLoadOp loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -329,6 +338,9 @@ private:
 				: pass(inPass),
 				subresourceRange(inUsage.subresourceRange),
 				type(inUsage.type),
+				layout(inUsage.layout),
+				stage(inUsage.stage),
+				access(inUsage.access),
 				reads(inUsage.reads),
 				writes(inUsage.writes),
 				loadOp(inUsage.loadOp),

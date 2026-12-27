@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <exception>
+#include <map>
+#include <tuple>
 #include <unordered_set>
 
 namespace
@@ -783,6 +785,7 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 		{
 			if (barrier.before == inPlan.before && barrier.after == inPlan.after)
 			{
+				waitStage |= barrier.extraDstStage;
 				waitStage |= barrier.resourceType == RenderGraph::ResourceType::IMAGE
 					? m_buildResult.GetImageAccessState(barrier.after, barrier.image, barrier.subresourceRange).stage
 					: m_buildResult.GetBufferAccessState(barrier.after, barrier.buffer).stage;
@@ -1014,6 +1017,7 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 			? QueueFamilyType::GRAPHICS : QueueFamilyType::COMPUTE);
 	};
 
+	// RG-3 will derive image ownership from physical cell accesses, separate from hazard fan-out.
 	auto funcUsesQueueOwnershipTransfer = [&](const RenderGraph::BarrierPlan& inPlan, uint32_t& outSrcFamily, uint32_t& outDstFamily)->bool
 	{
 		outSrcFamily = VK_QUEUE_FAMILY_IGNORED;
@@ -1044,6 +1048,8 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 
 	PipelineBarrierCommand::Parameters parameters;
 	std::vector<VulkanDetail::ResourceReference> resourceReferences;
+	using ImageBarrierKey = std::tuple<RenderGraph::ImageIndex, uint32_t, uint32_t>;
+	std::map<ImageBarrierKey, size_t> imageBarrierIndices;
 
 	for (const RenderGraph::BarrierPlan& plan : inBarrierPlans)
 	{
@@ -1093,6 +1099,26 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 			CHECK_TRUE(plan.image < m_images.size() && m_images[plan.image] != nullptr, "Render graph barrier image is not available!");
 			const RenderGraph::ImageSubresourceRange barrierRange =
 				m_buildResult.GetImageInfo(plan.image).NormalizeSubresourceRange(plan.subresourceRange);
+			if (!ownershipTransfer)
+			{
+				// Include the hazards' availability scopes in the cell's transition.
+				const ImageBarrierKey key{plan.image, barrierRange.baseMipLevel, barrierRange.baseArrayLayer};
+				const auto [position, inserted] = imageBarrierIndices.emplace(key, parameters.imageBarriers.size());
+				if (!inserted)
+				{
+					VkImageMemoryBarrier& barrier = parameters.imageBarriers[position->second];
+					CHECK_TRUE(barrier.newLayout == masks.newLayout, "Render graph cell has multiple destination layouts!");
+					if (masks.oldLayout != masks.newLayout)
+					{
+						CHECK_TRUE(barrier.oldLayout == barrier.newLayout || barrier.oldLayout == masks.oldLayout,
+							"Render graph cell has conflicting layout transitions!");
+						barrier.oldLayout = masks.oldLayout;
+					}
+					barrier.srcAccessMask |= masks.srcAccessMask;
+					barrier.dstAccessMask |= masks.dstAccessMask;
+					continue;
+				}
+			}
 			const ImageView view = m_images[plan.image]->View(_MakeImageViewInfo(barrierRange));
 			VkImageMemoryBarrier barrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 			barrier.srcAccessMask = masks.srcAccessMask;
