@@ -852,13 +852,11 @@ records, borrowed synchronization objects or callback captures.
 | Construction | Initialize both allocators and map queue roles to native queues. |
 | `Submit` via `SubmitQueue`, `EndFrame`, `PresentSwapchainImage` or `ExecuteCommandsAndWait` | Read and update queue progress, dependency mappings and pending completion records. Allocate binary semaphores for new dependency signals and a fence for a requested Host completion. Rollback can return both kinds of handles. External wait and signal handles are borrowed. |
 | `Wait` or `Poll`, including frame reuse and immediate execution | Completing one submission may reset and recycle fences and return consumed semaphores across **all** queues covered by that completion. Run the corresponding one-shot callbacks. A timeout leaves the fence pending. |
-| RenderGraph failure cleanup | `_DiscardGraphSignal` removes the mapping and clears the pending dependency. It discards an unconsumed signal after a successful drain, otherwise the allocator keeps it until teardown. |
 | Context and manager destruction | Existing idle waits precede completion processing and callbacks. The manager clears dependency mappings and destroys both allocators while the Device is live. |
 
 `CreateOrGetVkFence` and its result overload share the fence table and free
 list. `FreeVkFence` resets completed fences before reuse. Semaphore `Allocate`
 and `Free` share used and free lists. Return only idle, unsignaled semaphores.
-`Discard` destroys an idle allocated semaphore instead of recycling it.
 Allocator `Destroy` and destructors release both available and outstanding
 handles synchronously without waiting. Complete native use first.
 

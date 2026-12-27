@@ -12,7 +12,10 @@
 #include "utility/render_graph/render_graph_instance.h"
 #endif
 
+#include <cstdlib>
+#include <exception>
 #include <set>
+#include <string_view>
 #include <utility>
 #if defined(_MSC_VER) && defined(_DEBUG)
 #include <crtdbg.h>
@@ -61,7 +64,6 @@ struct ResourceSubmissionTestProbe
         std::vector<VkSemaphore> lastWaits, lastSignals;
         std::set<VkFence> signaled;
         size_t idleCount = 0;
-        size_t discardedSignals = 0;
         VkSemaphore producerSignal = VK_NULL_HANDLE;
         VkSemaphore consumerWait = VK_NULL_HANDLE;
         VkPipelineStageFlags2 waitStage = 0;
@@ -209,11 +211,9 @@ struct ResourceSubmissionTestProbe
         return VK_SUCCESS;
     }
 
-    static VKAPI_ATTR void VKAPI_CALL _DestroySemaphore(VkDevice, VkSemaphore semaphore, const VkAllocationCallbacks*)
+    static VKAPI_ATTR void VKAPI_CALL _DestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*)
     {
         ++activeHooks->destroyedSemaphores;
-        if (semaphore == activeHooks->producerSignal && activeHooks->idleCount != 0)
-            ++activeHooks->discardedSignals;
     }
 
     static VKAPI_ATTR void VKAPI_CALL _DestroyImage(VkDevice inDevice, VkImage inImage, const VkAllocationCallbacks*)
@@ -334,7 +334,7 @@ struct ResourceSubmissionTestProbe
     }
 
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
-    static void RenderGraphUsesCallerContext()
+    static void RenderGraphUsesCallerContext(size_t inFailAtSubmit = 0)
     {
         RenderGraph graph;
         RenderGraph::GraphicsPassInfo producer;
@@ -348,59 +348,74 @@ struct ResourceSubmissionTestProbe
 
         // No commands are recorded. The two submissions exercise synchronization
         // and caller-owned fences without a scheduler, command pool or GPU.
-        for (int failAt : { 0, 1, 2 })
+        int destroyed = 0;
+        HookScope hooks(destroyed);
+        auto context = _Context();
+        context->StartFrame();
+        RenderGraphInstance instance(graph);
+        HostFence graphicsFence, computeFence;
+        RenderGraphInstance::ExecuteInfo execute;
+        execute.SetDeviceContext(*context);
+        execute.SetGraphicsCompletionFence(graphicsFence);
+        execute.SetComputeCompletionFence(computeFence);
+        RenderGraphInstance::PassInfo pass;
+        bool failBeforeSubmit = inFailAtSubmit == 0;
+        pass.SetProcess([&](RenderGraphInstance::ExecutionContext&)
         {
-            int destroyed = 0;
-            HookScope hooks(destroyed);
-            auto context = _Context();
-            context->StartFrame();
-            RenderGraphInstance instance(graph);
-            HostFence graphicsFence, computeFence;
-            RenderGraphInstance::ExecuteInfo execute;
-            execute.SetDeviceContext(*context);
-            execute.SetGraphicsCompletionFence(graphicsFence);
-            execute.SetComputeCompletionFence(computeFence);
-            RenderGraphInstance::PassInfo pass;
-            pass.SetProcess([&](RenderGraphInstance::ExecutionContext&)
-            {
-                if (failAt == 1) hooks.state.nextSubmit = VK_ERROR_OUT_OF_HOST_MEMORY;
-            });
-            execute.SetUpPass("producer", pass);
-            pass.SetProcess([&](RenderGraphInstance::ExecutionContext&)
-            {
-                if (failAt == 2) hooks.state.nextSubmit = VK_ERROR_OUT_OF_HOST_MEMORY;
-            });
-            execute.SetUpPass("consumer", pass);
+            if (failBeforeSubmit) throw std::runtime_error("Graph pass preparation failed");
+        });
+        execute.SetUpPass("producer", pass);
+        pass.SetProcess([](RenderGraphInstance::ExecutionContext&) {});
+        execute.SetUpPass("consumer", pass);
 
-            bool failed = false;
+        if (inFailAtSubmit != 0)
+        {
+            hooks.state.failAtSubmitCount = inFailAtSubmit;
+            const auto previousHandler = std::set_terminate([]
+            {
+                const auto error = std::current_exception();
+                if (error && activeHooks->submitCount == activeHooks->failAtSubmitCount &&
+                    activeHooks->idleCount == 0 && activeHooks->waitCount == 0)
+                {
+                    try { std::rethrow_exception(error); }
+                    catch (const std::runtime_error& failure)
+                    {
+                        if (std::string_view(failure.what()) == "Failed to submit command queue!")
+                            std::_Exit(EXIT_SUCCESS);
+                    }
+                    catch (...) {}
+                }
+                std::_Exit(EXIT_FAILURE);
+            });
             try
             {
                 instance.Execute(execute);
             }
-            catch (const std::runtime_error& error)
-            {
-                CHECK_TRUE(std::string(error.what()).find("Failed to submit command queue") != std::string::npos, error.what());
-                failed = true;
-            }
-            const bool partial = failAt == 2;
-            CHECK_TRUE(failed == (failAt != 0) && hooks.state.submitCount == (failAt == 1 ? 1 : 2));
-            CHECK_TRUE(hooks.state.waitCount == 0 && hooks.state.idleCount == (partial ? 1 : 0),
-                "Only a partial graph submission requires a device drain!");
-            CHECK_TRUE(hooks.state.discardedSignals == (partial ? 1 : 0) &&
-                context->m_uptrCommandQueueManager->m_dependencySemaphores.empty(),
-                "A failed consumer must discard the pending signal after the device drain!");
-            if (failAt != 1)
-            {
-                CHECK_TRUE(hooks.state.producerSignal != VK_NULL_HANDLE && hooks.state.consumerWait == hooks.state.producerSignal &&
-                    hooks.state.waitStage == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                    "An explicit edge without a resource barrier must wait for all commands!");
-                context->Wait(graphicsFence);
-            }
-            if (!failed) context->Wait(computeFence);
-            CHECK_TRUE(hooks.state.waitCount == (failed ? failAt - 1 : 2),
-                "Each successful graph submission must use its caller's completion fence!");
-            context->EndFrame();
+            catch (...) { std::_Exit(EXIT_FAILURE); }
+            std::set_terminate(previousHandler);
+            CHECK_TRUE(false, "A graph submission failure must terminate the process!");
         }
+
+        bool rejected = false;
+        try { instance.Execute(execute); }
+        catch (const std::runtime_error& error)
+        {
+            rejected = std::string_view(error.what()) == "Graph pass preparation failed";
+        }
+        CHECK_TRUE(rejected && hooks.state.submitCount == 0,
+            "A preparation error before the first graph submission must throw to the caller!");
+
+        failBeforeSubmit = false;
+        instance.Execute(execute);
+        CHECK_TRUE(hooks.state.submitCount == 2 && hooks.state.waitCount == 0 && hooks.state.idleCount == 0,
+            "Successful graph execution must submit both batches without waiting for the GPU!");
+        CHECK_TRUE(hooks.state.producerSignal != VK_NULL_HANDLE && hooks.state.consumerWait == hooks.state.producerSignal &&
+            hooks.state.waitStage == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            "An explicit edge without a resource barrier must wait for all commands!");
+        context->Wait(graphicsFence);
+        context->Wait(computeFence);
+        CHECK_TRUE(hooks.state.waitCount == 2, "Each graph submission must use its caller's completion fence!");
+        context->EndFrame();
     }
 #endif
 
@@ -871,6 +886,13 @@ struct ResourceSubmissionTestProbe
         hooks.state.expectAlive = false;
     }
 };
+
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+void RunRenderGraphSubmitFailureCase(size_t inFailAtSubmit)
+{
+    ResourceSubmissionTestProbe::RenderGraphUsesCallerContext(inFailAtSubmit);
+}
+#endif
 
 void RunResourceSubmissionTests()
 {

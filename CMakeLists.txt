@@ -153,6 +153,11 @@ if(LVK2_BUILD_TESTS)
     endif()
 
     if(LVK2_ENABLE_RENDER_GRAPH)
+        add_test(NAME render_graph_first_submit_failure
+            COMMAND learn_vulkan_tests --render-graph-first-submit-failure)
+        add_test(NAME render_graph_partial_submit_failure
+            COMMAND learn_vulkan_tests --render-graph-partial-submit-failure)
+
         # Recompile only the Host planner with the extension guards unavailable.
         add_executable(render_graph_no_extensions
             src/test/render_graph_no_extensions.cpp

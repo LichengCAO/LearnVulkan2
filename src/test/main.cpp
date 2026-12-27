@@ -1876,6 +1876,9 @@ void RunHostCreateInfoFinalizeTests();
 void RunRenderPassFinalizeTests();
 void RunResourceLifetimeTests();
 void RunResourceSubmissionTests();
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+void RunRenderGraphSubmitFailureCase(size_t inFailAtSubmit);
+#endif
 void RunInlineExecutionTests();
 void RunSwapchainTests();
 void RunDescriptorPoolTests();
@@ -1893,6 +1896,14 @@ auto main(int argc, char** argv) -> int
 	}
 	try
 	{
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+		if (argc == 2)
+		{
+			const std::string_view argument(argv[1]);
+			if (argument == "--render-graph-first-submit-failure") RunRenderGraphSubmitFailureCase(1);
+			if (argument == "--render-graph-partial-submit-failure") RunRenderGraphSubmitFailureCase(2);
+		}
+#endif
 		if (argc == 2 && std::string_view(argv[1]) == "--swapchain")
 		{
 			RunSwapchainTests();

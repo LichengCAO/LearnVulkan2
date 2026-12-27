@@ -12,6 +12,7 @@
 #include "image.h"
 
 #include <algorithm>
+#include <exception>
 #include <unordered_set>
 
 namespace
@@ -1243,14 +1244,6 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 	const RenderGraph::SubmitBoundary& graphBoundary = m_buildResult.GetGraphSubmitBoundary();
 	const bool usesGraphicsQueue = graphBoundary.lastGraphicsSubmit != INVALID_INDEX;
 	const bool usesComputeQueue = graphBoundary.lastComputeSubmit != INVALID_INDEX;
-	CHECK_TRUE(context.m_frameActive, "Render graph execution requires an active frame!");
-	auto hasPendingCommands = [&](QueueFamilyType queue) -> bool
-	{
-		return !context.m_queueRecordingStates[DeviceContext::_GetQueueIndex(queue)].pendingRecordings.empty();
-	};
-	CHECK_TRUE(!(usesGraphicsQueue && hasPendingCommands(QueueFamilyType::GRAPHICS)) &&
-		!(usesComputeQueue && hasPendingCommands(QueueFamilyType::COMPUTE)),
-		"Submit pending commands before executing the render graph!");
 	CHECK_TRUE(!usesGraphicsQueue || inExecuteInfo.m_graphicsCompletionFence != nullptr,
 		"A graphics completion fence is required for this render graph execution!");
 	CHECK_TRUE(!usesComputeQueue || inExecuteInfo.m_computeCompletionFence != nullptr,
@@ -1299,40 +1292,20 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		}
 	}
 	std::vector<std::unique_ptr<QueueDependency>> queueSyncDependencies;
-	bool submitted = false;
+	bool submissionStarted = false;
 	auto submitGraphBatch = [&](QueueFamilyType queue, CommandBuffer&& commands, const SubmissionSyncInfo& syncInfo)
 	{
-		auto& pending = context.m_queueRecordingStates[DeviceContext::_GetQueueIndex(queue)].pendingRecordings;
-		CHECK_TRUE(pending.empty(), "Graph submissions require an empty queue!");
 		std::vector<CommandBuffer> buffers;
 		buffers.push_back(std::move(commands));
 		context.CommitCommandsToQueue(queue, std::move(buffers));
-		try
-		{
-			context.SubmitQueue(queue, syncInfo);
-			submitted = true;
-		}
-		catch (...)
-		{
-			// A graph batch cannot be retried after its synchronization edges expire.
-			// SubmitQueue may have failed before joining the recording worker.
-			if (!pending.empty())
-			{
-				auto recording = std::move(pending.back());
-				pending.pop_back();
-				if (const auto* ticket = std::get_if<FrameSlot::RecordingTicket>(&recording))
-					context._GetCurrentFrameContext().TakeRecordingResult(*ticket);
-			}
-			throw;
-		}
+		submissionStarted = true;
+		context.SubmitQueue(queue, syncInfo);
 	};
-	try
+	queueSyncDependencies.reserve(m_compiledPlan.queueSyncEdges.size());
+	for (uint32_t edgeIndex = 0; edgeIndex < m_compiledPlan.queueSyncEdges.size(); ++edgeIndex)
 	{
-		queueSyncDependencies.reserve(m_compiledPlan.queueSyncEdges.size());
-		for (uint32_t edgeIndex = 0; edgeIndex < m_compiledPlan.queueSyncEdges.size(); ++edgeIndex)
-		{
-			queueSyncDependencies.push_back(std::make_unique<QueueDependency>());
-		}
+		queueSyncDependencies.push_back(std::make_unique<QueueDependency>());
+	}
 
 	auto funcAppendCompiledCommands = [](const std::vector<std::unique_ptr<Command>>& inCommands, CommandBuffer& inCommandBuffer) -> bool
 	{
@@ -1387,79 +1360,81 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		}
 	};
 
-	for (uint32_t submitIndex = 0; submitIndex < m_compiledPlan.submitBatches.size(); ++submitIndex)
+	try
 	{
-		const CompiledSubmitBatch& submitBatch = m_compiledPlan.submitBatches[submitIndex];
-		CommandBuffer graphicsCommandBuffer;
-		CommandBuffer computeCommandBuffer;
-		bool hasGraphicsCommands = false;
-		bool hasComputeCommands = false;
-
-		for (const CompiledPassGroup& group : submitBatch.graphicsGroups)
+		for (uint32_t submitIndex = 0; submitIndex < m_compiledPlan.submitBatches.size(); ++submitIndex)
 		{
-			const std::vector<PassIndex>& passBatch = group.passes;
-			CHECK_TRUE(!passBatch.empty(), "Render graph graphics batch cannot be empty!");
+			const CompiledSubmitBatch& submitBatch = m_compiledPlan.submitBatches[submitIndex];
+			CommandBuffer graphicsCommandBuffer;
+			CommandBuffer computeCommandBuffer;
+			bool hasGraphicsCommands = false;
+			bool hasComputeCommands = false;
 
-			hasGraphicsCommands = funcAppendCompiledCommands(group.prologueCommands, graphicsCommandBuffer) || hasGraphicsCommands;
+			for (const CompiledPassGroup& group : submitBatch.graphicsGroups)
+			{
+				const std::vector<PassIndex>& passBatch = group.passes;
+				CHECK_TRUE(!passBatch.empty(), "Render graph graphics batch cannot be empty!");
 
-			if (group.managedRenderPass != INVALID_INDEX)
-			{
-				CHECK_TRUE(group.managedRenderPass < m_managedRenderPasses.size(), "Invalid compiled managed render pass index!");
-				ManagedRenderPass* managedRenderPass = &m_managedRenderPasses[group.managedRenderPass];
-				_AppendRenderPassCommands(passBatch, *managedRenderPass, graphicsCommandBuffer);
-				hasGraphicsCommands = true;
-			}
-			else
-			{
-				for (PassIndex passIndex : passBatch)
+				hasGraphicsCommands = funcAppendCompiledCommands(group.prologueCommands, graphicsCommandBuffer) || hasGraphicsCommands;
+
+				if (group.managedRenderPass != INVALID_INDEX)
 				{
-					_AppendPassCommands(passIndex, graphicsCommandBuffer);
+					CHECK_TRUE(group.managedRenderPass < m_managedRenderPasses.size(), "Invalid compiled managed render pass index!");
+					ManagedRenderPass* managedRenderPass = &m_managedRenderPasses[group.managedRenderPass];
+					_AppendRenderPassCommands(passBatch, *managedRenderPass, graphicsCommandBuffer);
 					hasGraphicsCommands = true;
 				}
+				else
+				{
+					for (PassIndex passIndex : passBatch)
+					{
+						_AppendPassCommands(passIndex, graphicsCommandBuffer);
+						hasGraphicsCommands = true;
+					}
+				}
+
+				hasGraphicsCommands = funcAppendCompiledCommands(group.epilogueCommands, graphicsCommandBuffer) || hasGraphicsCommands;
+				hasGraphicsCommands = funcAppendCompiledCommands(group.queueReleaseCommands, graphicsCommandBuffer) || hasGraphicsCommands;
 			}
 
-			hasGraphicsCommands = funcAppendCompiledCommands(group.epilogueCommands, graphicsCommandBuffer) || hasGraphicsCommands;
-			hasGraphicsCommands = funcAppendCompiledCommands(group.queueReleaseCommands, graphicsCommandBuffer) || hasGraphicsCommands;
-		}
-
-		for (const CompiledPassGroup& group : submitBatch.computeGroups)
-		{
-			CHECK_TRUE(!group.passes.empty(), "Render graph compute group cannot be empty!");
-			CHECK_TRUE(group.managedRenderPass == INVALID_INDEX, "Compute pass group cannot use a managed render pass!");
-
-			hasComputeCommands = funcAppendCompiledCommands(group.prologueCommands, computeCommandBuffer) || hasComputeCommands;
-
-			for (PassIndex passIndex : group.passes)
+			for (const CompiledPassGroup& group : submitBatch.computeGroups)
 			{
-				_AppendPassCommands(passIndex, computeCommandBuffer);
-				hasComputeCommands = true;
+				CHECK_TRUE(!group.passes.empty(), "Render graph compute group cannot be empty!");
+				CHECK_TRUE(group.managedRenderPass == INVALID_INDEX, "Compute pass group cannot use a managed render pass!");
+
+				hasComputeCommands = funcAppendCompiledCommands(group.prologueCommands, computeCommandBuffer) || hasComputeCommands;
+
+				for (PassIndex passIndex : group.passes)
+				{
+					_AppendPassCommands(passIndex, computeCommandBuffer);
+					hasComputeCommands = true;
+				}
+
+				hasComputeCommands = funcAppendCompiledCommands(group.epilogueCommands, computeCommandBuffer) || hasComputeCommands;
+				hasComputeCommands = funcAppendCompiledCommands(group.queueReleaseCommands, computeCommandBuffer) || hasComputeCommands;
 			}
 
-			hasComputeCommands = funcAppendCompiledCommands(group.epilogueCommands, computeCommandBuffer) || hasComputeCommands;
-			hasComputeCommands = funcAppendCompiledCommands(group.queueReleaseCommands, computeCommandBuffer) || hasComputeCommands;
-		}
-
-		if (hasGraphicsCommands)
-		{
-			SubmissionSyncInfo syncInfo = funcFillSyncInfo(submitBatch.graphicsWaitSyncs, submitBatch.graphicsSignalSyncs);
-			funcAppendExternalSync(syncInfo, submitIndex, RenderGraph::QueueType::GRAPHICS);
-			if (submitIndex == graphBoundary.lastGraphicsSubmit)
+			if (hasGraphicsCommands)
 			{
-				syncInfo.SetFence(*inExecuteInfo.m_graphicsCompletionFence);
+				SubmissionSyncInfo syncInfo = funcFillSyncInfo(submitBatch.graphicsWaitSyncs, submitBatch.graphicsSignalSyncs);
+				funcAppendExternalSync(syncInfo, submitIndex, RenderGraph::QueueType::GRAPHICS);
+				if (submitIndex == graphBoundary.lastGraphicsSubmit)
+				{
+					syncInfo.SetFence(*inExecuteInfo.m_graphicsCompletionFence);
+				}
+				submitGraphBatch(QueueFamilyType::GRAPHICS, std::move(graphicsCommandBuffer), syncInfo);
 			}
-			submitGraphBatch(QueueFamilyType::GRAPHICS, std::move(graphicsCommandBuffer), syncInfo);
-		}
-		if (hasComputeCommands)
-		{
-			SubmissionSyncInfo syncInfo = funcFillSyncInfo(submitBatch.computeWaitSyncs, submitBatch.computeSignalSyncs);
-			funcAppendExternalSync(syncInfo, submitIndex, RenderGraph::QueueType::COMPUTE);
-			if (submitIndex == graphBoundary.lastComputeSubmit)
+			if (hasComputeCommands)
 			{
-				syncInfo.SetFence(*inExecuteInfo.m_computeCompletionFence);
+				SubmissionSyncInfo syncInfo = funcFillSyncInfo(submitBatch.computeWaitSyncs, submitBatch.computeSignalSyncs);
+				funcAppendExternalSync(syncInfo, submitIndex, RenderGraph::QueueType::COMPUTE);
+				if (submitIndex == graphBoundary.lastComputeSubmit)
+				{
+					syncInfo.SetFence(*inExecuteInfo.m_computeCompletionFence);
+				}
+				submitGraphBatch(QueueFamilyType::COMPUTE, std::move(computeCommandBuffer), syncInfo);
 			}
-			submitGraphBatch(QueueFamilyType::COMPUTE, std::move(computeCommandBuffer), syncInfo);
 		}
-	}
 		for (const std::unique_ptr<QueueDependency>& dependency : queueSyncDependencies)
 		{
 			CHECK_TRUE(dependency != nullptr && !dependency->_HasPendingSignal(),
@@ -1468,28 +1443,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 	}
 	catch (...)
 	{
-		if (!submitted) throw;
-
-		// A partial execution may never submit the consumer or completion fence.
-		// Retire outstanding signals without issuing another fallible submission.
-		auto discardSignals = [&](bool deviceIdle)
-		{
-			auto& manager = *context.m_uptrCommandQueueManager;
-			for (const auto& dependency : queueSyncDependencies)
-				manager._DiscardGraphSignal(*dependency, deviceIdle);
-			for (const auto& binding : externalDependencyBindings)
-				manager._DiscardGraphSignal(*binding.dependency, deviceIdle);
-		};
-		try
-		{
-			MyDevice::GetInstance().WaitIdle();
-		}
-		catch (...)
-		{
-			discardSignals(false);
-			throw;
-		}
-		discardSignals(true);
+		if (submissionStarted) std::terminate();
 		throw;
 	}
 }

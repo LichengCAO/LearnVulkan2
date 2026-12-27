@@ -30,7 +30,6 @@ public:
 // Thread-affine. Public methods must be called from the owning thread.
 class DeviceContext
 {
-    friend class RenderGraphInstance;
     friend struct ResourceSubmissionTestProbe;
 private:
 	struct QueueRecordingState final

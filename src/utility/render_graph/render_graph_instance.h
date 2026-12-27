@@ -232,6 +232,8 @@ private:
 public:
 	RenderGraphInstance(const RenderGraph& inRenderGraph);
 	~RenderGraphInstance();
+	// Execute in an active frame with no pending recordings on the queues the graph uses.
+	// After the first batch is queued for recording, an execution failure terminates the process.
 	void Execute(const ExecuteInfo& inExecuteInfo);
 };
 

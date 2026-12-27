@@ -75,9 +75,9 @@ instance.Execute(executeInfo);
 ```
 
 `context` 是调用者持有的 `DeviceContext`。在其所属线程的 `StartFrame()` 与
-`EndFrame()` 之间执行 Graph。应先提交相关队列上已有的录制请求，因为
-`SubmitQueue()` 会消费该队列的所有待提交请求。外部依赖的生产和消费、
-Graph 提交以及完成 fence 的等待都应使用同一个 context。
+`EndFrame()` 之间执行 Graph。调用者须先提交相关队列上已有的录制请求，因为
+`SubmitQueue()` 会消费该队列的所有待提交请求。pass 回调通过 Graph 提供的命令缓冲录制。
+外部依赖的生产和消费、Graph 提交以及完成 fence 的等待都应使用同一个 context。
 
 `RenderGraphInstance` 构造时创建 internal resource。每次 `Execute()` 都必须通过 `ExecuteInfo::SetUpPass()` 提供所有 active pass 的 process；pass process 和 clear-value override 不会沿用上一次 Execute 的配置。包含 external Vulkan handle 的 barrier command、image view 和 framebuffer 在 `Execute()` 绑定外部资源后准备。Internal resource 会跨 Execute 保留；调用者必须在同一 Instance 再次 Execute 或销毁前完成上一次 Execute。Swapchain size 改变时，应在相关 GPU 工作完成后重建整个 Instance。
 
@@ -114,11 +114,9 @@ consumer wait 成功提交后，旧 binary semaphore 以 consumer queue/version 
 
 外部资源、dependency 和 completion fence 必须存活到相关提交完成。`RenderGraphInstance` 不会等待或追踪 completion fence；调用者必须在再次 Execute 或销毁 instance 前等待相关 fence。Release dependency 在被后续 consumer wait 前不能销毁。
 
-正常执行和首次提交前的验证都不会等待 GPU。如果已有部分提交成功，后续失败
-可能使完成 fence 或依赖的消费端无法提交。此时 Execute 在异常路径上等待设备
-空闲，丢弃本次 Graph 关联的未消费信号，然后传播异常。不要等待未提交的
-fence，也不要继续使用这些信号。若设备等待本身失败，semaphore 由分配器保留
-到销毁时处理。
+第一批命令成功排入录制前，验证或准备失败会向调用者抛出异常。从第一批命令成功
+排入录制起，`Execute()` 遇到失败会调用 `std::terminate()`。这包括第一批提交失败，
+以及后续批次准备或提交失败。
 
 ## 当前限制
 
