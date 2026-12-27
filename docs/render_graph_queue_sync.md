@@ -105,11 +105,13 @@ instance.Execute(executeInfo);
 ```
 
 `context` 是调用者持有的 `DeviceContext`。在其所属线程的 `StartFrame()` 与
-`EndFrame()` 之间执行 Graph。调用者须先提交相关队列上已有的录制请求，因为
-`SubmitQueue()` 会消费该队列的所有待提交请求。pass 回调通过 Graph 提供的命令缓冲录制。
-外部依赖的生产和消费、Graph 提交以及完成 fence 的等待都应使用同一个 context。
+`EndFrame()` 之间执行 Graph。`Execute()` 要求 Graph 使用的逻辑队列没有待提交的录制请求，并保留其他队列上的请求。
+pass 回调通过 Graph 提供的命令缓冲录制。
 
 `RenderGraphInstance` 构造时只为活跃 Pass 使用的内部资源创建物理存储。`Execute()` 只要求绑定活跃 Pass 使用的外部资源。已声明但未使用的外部资源可以省略绑定，只提供资源指针时会被忽略。如果为它提供 acquire 或 release 依赖，`Execute()` 会在提交前报错。
+
+活跃的外部 `Buffer` 必须已创建。其 usage 必须包含资源声明和活跃 Pass 要求的标志。
+如果资源声明指定了大小，实际容量必须达到声明值。
 
 `BuildResult::GetBufferIndex()` 和 `GetImageIndex()` 返回活跃资源的物理索引。同一物理资源的别名共享索引。未声明的名称和没有活跃访问的资源分别报错。被裁 Pass 仍可按名称查询，其访问记录保留资源名称，物理索引为 `INVALID_INDEX`。
 
@@ -117,9 +119,9 @@ instance.Execute(executeInfo);
 
 ## Dependency 语义
 
-Acquire dependency 必须持有 producer 已 signal 的 pending semaphore。RenderGraph 在该资源声明 queue 的最早访问 submit wait。
+Acquire dependency 必须持有由执行 Graph 的 `DeviceContext` 提交 signal 的 pending semaphore。RenderGraph 在该资源声明 queue 的最早访问 submit wait。
 
-Release dependency在该资源声明 queue 的最晚访问 submit signal。调用者随后可以在外部 consumer submit 中 wait。
+单独用于 release 的 dependency 必须没有 pending signal。RenderGraph 在该资源声明 queue 的最晚访问 submit signal。调用者随后可通过同一个 `DeviceContext` 提交外部 consumer 的 wait。
 
 同一个 dependency 可以同时用于 acquire 和 release：
 
@@ -142,15 +144,15 @@ external producer signal S0
 
 ## Completion 和回收
 
-调用者必须为 Graph 实际使用的每个 queue role 提供一个 `HostFence`。同时使用 graphics 和 compute 时需要两个不同的 fence。
+调用者必须为 Graph 实际使用的每个 queue role 提供一个可用的 `HostFence`。同时使用 graphics 和 compute 时需要两个不同的 fence。如果 fence 已绑定上一次提交，先用提交该 fence 的 `DeviceContext` 调用 `Wait()` 或用 `Poll()` 确认完成并消费该提交。
 
 consumer wait 成功提交后，旧 binary semaphore 以 consumer queue/version 进入 retired 队列。`DeviceContext::Poll()`、`Wait()`、后续 host fence 完成或 manager 销毁会推进 completed frontier，并回收已覆盖的 semaphore。
 
 外部资源、dependency 和 completion fence 必须存活到相关提交完成。`RenderGraphInstance` 不会等待或追踪 completion fence；调用者必须在再次 Execute 或销毁 instance 前等待相关 fence。Release dependency 在被后续 consumer wait 前不能销毁。
 
-第一批命令成功排入录制前，验证或准备失败会向调用者抛出异常。从第一批命令成功
-排入录制起，`Execute()` 遇到失败会调用 `std::terminate()`。这包括第一批提交失败，
-以及后续批次准备或提交失败。
+`Execute()` 在执行 pass 回调前检查 Context、队列、fence、外部资源和外部依赖。第一批命令成功排入录制前，
+验证或准备失败会向调用者抛出异常。调用者可修正输入并重试。从第一批命令成功排入录制起，
+`Execute()` 遇到失败会调用 `std::terminate()`，包括第一批提交失败以及后续批次准备或提交失败。
 
 ## 当前限制
 

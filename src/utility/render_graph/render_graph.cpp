@@ -493,6 +493,7 @@ void RenderGraph::PassInfo::AddDescriptorUniformBuffer(const std::string& inName
 
 	BufferUsage usage;
 	usage.buffer = inName;
+	usage.requiredUsage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 	usage.stage = inReadStage;
 	usage.access = VK_ACCESS_2_UNIFORM_READ_BIT;
 	usage.reads = true;
@@ -509,6 +510,7 @@ void RenderGraph::PassInfo::AddDescriptorStorageBuffer(
 
 	BufferUsage usage;
 	usage.buffer = inName;
+	usage.requiredUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 	usage.stage = inStage;
 	_SetStorageAccess(usage, inAccessMode);
 	m_bufferUsages.push_back(usage);
@@ -2070,6 +2072,11 @@ void RenderGraph::_MaterializePhysicalResources(BuildContext& inoutContext, Buil
 		{
 			usage.bufferIndex = logicalToPhysicalBuffers.at(usage.bufferIndex);
 			CHECK_TRUE(usage.bufferIndex < inoutContext.buffers.size(), "Materialized render graph buffer index is invalid!");
+			BufferInfo& bufferInfo = inoutContext.bufferInfos[usage.bufferIndex];
+			if (bufferInfo.m_external)
+			{
+				bufferInfo.m_usage |= usage.requiredUsage;
+			}
 			inoutContext.buffers[usage.bufferIndex].usages.emplace_back(passIndex, usage);
 		}
 	}

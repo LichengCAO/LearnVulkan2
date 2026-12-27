@@ -450,6 +450,11 @@ void RenderGraphInstance::_BindExternalResources()
 			CHECK_TRUE(m_externalBufferInfos[index].has_value(), "External render graph buffer is not set up!");
 			Buffer* buffer = m_externalBufferInfos[index]->pBuffer;
 			CHECK_TRUE(buffer != nullptr, "External render graph buffer is null!");
+			CHECK_TRUE(buffer->IsValid(), "External render graph buffer is not created!");
+			const Buffer::Information& bufferInfo = buffer->GetBufferInformation();
+			CHECK_TRUE((bufferInfo.usage & graphBuffer.m_usage) == graphBuffer.m_usage,
+				"External render graph buffer is missing required usages!");
+			CHECK_TRUE(bufferInfo.size >= graphBuffer.m_size, "External render graph buffer is smaller than declared!");
 			m_buffers[index] = buffer;
 		}
 		CHECK_TRUE(m_buffers[index] != nullptr, "Render graph buffer is not available!");
@@ -1269,9 +1274,14 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 {
 	CHECK_TRUE(inExecuteInfo.m_deviceContext != nullptr, "Render graph execution requires a device context!");
 	DeviceContext& context = *inExecuteInfo.m_deviceContext;
+	CHECK_TRUE(context.HasActiveFrame(), "Render graph execution requires an active frame!");
 	const RenderGraph::SubmitBoundary& graphBoundary = m_buildResult.GetGraphSubmitBoundary();
 	const bool usesGraphicsQueue = graphBoundary.lastGraphicsSubmit != INVALID_INDEX;
 	const bool usesComputeQueue = graphBoundary.lastComputeSubmit != INVALID_INDEX;
+	CHECK_TRUE(!usesGraphicsQueue || !context.HasPendingRecordings(QueueFamilyType::GRAPHICS),
+		"Cannot execute a render graph while graphics recordings are pending!");
+	CHECK_TRUE(!usesComputeQueue || !context.HasPendingRecordings(QueueFamilyType::COMPUTE),
+		"Cannot execute a render graph while compute recordings are pending!");
 	CHECK_TRUE(!usesGraphicsQueue || inExecuteInfo.m_graphicsCompletionFence != nullptr,
 		"A graphics completion fence is required for this render graph execution!");
 	CHECK_TRUE(!usesComputeQueue || inExecuteInfo.m_computeCompletionFence != nullptr,
@@ -1280,17 +1290,18 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		!usesGraphicsQueue || !usesComputeQueue ||
 		inExecuteInfo.m_graphicsCompletionFence != inExecuteInfo.m_computeCompletionFence,
 		"Graphics and compute completion fences must be different objects!");
+	CHECK_TRUE(!usesGraphicsQueue || !inExecuteInfo.m_graphicsCompletionFence->HasUnconsumedSubmission(),
+		"Graphics completion fence is still bound to an unconsumed submission!");
+	CHECK_TRUE(!usesComputeQueue || !inExecuteInfo.m_computeCompletionFence->HasUnconsumedSubmission(),
+		"Compute completion fence is still bound to an unconsumed submission!");
 
 	_ApplyPasses(inExecuteInfo);
-	_DestroyManagedRenderPasses();
-	m_compiledPlan = {};
 	_ApplyExternalResources(inExecuteInfo);
 	_BindExternalResources();
-	_CreateManagedRenderPasses();
-	_BuildCompiledGraphPlan();
 
-	std::vector<std::vector<QueueDependency*>> externalWaits(m_compiledPlan.submitBatches.size() * 2);
-	std::vector<std::vector<QueueDependency*>> externalSignals(m_compiledPlan.submitBatches.size() * 2);
+	const size_t queueSubmitCount = static_cast<size_t>(m_buildResult.GetSubmitBatchCount()) * 2;
+	std::vector<std::vector<QueueDependency*>> externalWaits(queueSubmitCount);
+	std::vector<std::vector<QueueDependency*>> externalSignals(queueSubmitCount);
 	const std::vector<ExternalDependencyBinding> externalDependencyBindings =
 		_BuildExternalDependencyBindings();
 
@@ -1299,9 +1310,11 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		CHECK_TRUE(binding.dependency != nullptr, "External resource queue dependency is null!");
 		const bool hasWait = binding.waitSubmit != INVALID_INDEX;
 		const bool hasSignal = binding.signalSubmit != INVALID_INDEX;
-		CHECK_TRUE(!hasWait || binding.dependency->_HasPendingSignal(),
+		CHECK_TRUE(!hasWait || binding.dependency->HasPendingSignal(),
 			"External acquire dependency has no pending signal!");
-		CHECK_TRUE(hasWait || !hasSignal || !binding.dependency->_HasPendingSignal(),
+		CHECK_TRUE(!hasWait || context.OwnsPendingSignal(*binding.dependency),
+			"External acquire dependency was signaled on a different device context!");
+		CHECK_TRUE(hasWait || !hasSignal || !binding.dependency->HasPendingSignal(),
 			"External release dependency already has a pending signal!");
 		if (hasWait && hasSignal)
 		{
@@ -1319,6 +1332,12 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 			externalSignals[static_cast<size_t>(binding.signalSubmit) * 2 + queueOffset].push_back(binding.dependency);
 		}
 	}
+
+	_DestroyManagedRenderPasses();
+	m_compiledPlan = {};
+	_CreateManagedRenderPasses();
+	_BuildCompiledGraphPlan();
+
 	std::vector<std::unique_ptr<QueueDependency>> queueSyncDependencies;
 	bool submissionStarted = false;
 	auto submitGraphBatch = [&](QueueFamilyType queue, CommandBuffer&& commands, const SubmissionSyncInfo& syncInfo)
@@ -1465,7 +1484,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		}
 		for (const std::unique_ptr<QueueDependency>& dependency : queueSyncDependencies)
 		{
-			CHECK_TRUE(dependency != nullptr && !dependency->_HasPendingSignal(),
+			CHECK_TRUE(dependency != nullptr && !dependency->HasPendingSignal(),
 				"Render graph execution left a pending queue dependency!");
 		}
 	}

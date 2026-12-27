@@ -54,7 +54,7 @@ private:
 	struct UninitializedTag final
 	{
 	};
-	using DependencySemaphoreMap = std::unordered_map<QueueDependency*, VkSemaphore>;
+	using DependencySemaphoreMap = std::unordered_map<const QueueDependency*, VkSemaphore>;
 
 	struct DependencySignal final
 	{
@@ -140,6 +140,10 @@ public:
 	void Submit(
 		QueueFamilyType inQueueFamilyType,
 		SubmitInfo inSubmitInfo);
+	auto OwnsPendingSignal(const QueueDependency& inDependency) const -> bool
+	{
+		return m_dependencySemaphores.contains(&inDependency);
+	}
 	void Wait(HostFence& inFence);
 	auto Poll(HostFence& inFence)->bool;
 };

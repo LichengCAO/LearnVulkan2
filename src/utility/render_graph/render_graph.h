@@ -120,6 +120,7 @@ private:
 	{
 		std::string buffer;
 		BufferIndex bufferIndex = INVALID_INDEX;
+		VkBufferUsageFlags requiredUsage = 0;
 		VkPipelineStageFlags2 stage = 0;
 		VkAccessFlags2 access = 0;
 		bool reads = false;

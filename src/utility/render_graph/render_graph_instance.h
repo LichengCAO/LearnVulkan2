@@ -117,9 +117,9 @@ public:
 		HostFence* m_computeCompletionFence = nullptr;
 
 	public:
-		// Borrow a context with an active frame. Use its owning thread and submit
-		// prior work on both graph queues before Execute. All dependencies and
-		// completion fences must belong to this context.
+		// Use the context on its owning thread with an active frame. Submit
+		// pending recordings on the queues used by the graph before Execute.
+		// Acquire dependencies must have been signaled on this context.
 		void SetDeviceContext(DeviceContext& inContext) { m_deviceContext = &inContext; }
 		void SetUpPass(
 			const std::string& inName,
@@ -234,7 +234,8 @@ private:
 public:
 	RenderGraphInstance(const RenderGraph& inRenderGraph);
 	~RenderGraphInstance();
-	// Execute in an active frame with no pending recordings on the queues the graph uses.
+	// Execution checks the frame, used queues and fences, and external bindings
+	// before queuing any graph commands. A preflight failure can be retried.
 	// After the first batch is queued for recording, an execution failure terminates the process.
 	void Execute(const ExecuteInfo& inExecuteInfo);
 };

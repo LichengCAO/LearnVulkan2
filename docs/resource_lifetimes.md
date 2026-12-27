@@ -741,8 +741,11 @@ Command references move into the recording result before CPU command storage
 is cleared. After a successful submission, the frame slot retains the
 references until its queues complete and its callbacks run. A failed
 recording is discarded. Other recordings remain queued in order for retry
-if recording or submission fails. RenderGraph discards its own unsubmitted
-batch on failure because its synchronization edges expire with execution.
+if recording or submission fails. RenderGraph checks its execution inputs
+before it enqueues commands. If validation or preparation fails before the first
+enqueue succeeds, `Execute()` throws and the caller can correct the input and
+retry. After the first successful enqueue, `Execute()` calls `std::terminate()`
+on failure, including failure of the first submission.
 `ExecuteCommandsAndWait()` uses its own HostFence completion callback. If the
 native wait fails, it resolves pending work before releasing its temporary
 command pool and propagating the error.

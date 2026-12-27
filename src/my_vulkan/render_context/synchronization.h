@@ -2,8 +2,6 @@
 
 #include "private/submission_frontier.h"
 
-class RenderGraphInstance;
-
 // A linear GPU dependency transferred between queue submissions.
 //
 // A chain starts with a signal-only submit, may be advanced by wait-and-signal
@@ -12,12 +10,12 @@ class RenderGraphInstance;
 //   middle submit : wait S0, signal S1
 //   final submit  : wait S1
 //
-// SubmissionManager owns the underlying synchronization resources. This
-// object only carries a pending dependency and its producer submission frontier.
+// The producer's DeviceContext owns the underlying synchronization resources.
+// Submit the wait on that context. After a successful wait-only submit,
+// any context may signal the dependency again.
 class QueueDependency final
 {
 	friend class SubmissionManager;
-	friend class RenderGraphInstance;
 
 private:
 	bool m_hasPendingSignal = false;
@@ -31,8 +29,9 @@ public:
 	QueueDependency& operator=(QueueDependency&&) = delete;
 	~QueueDependency() noexcept;
 
+	auto HasPendingSignal() const noexcept -> bool { return m_hasPendingSignal; }
+
 private:
-	auto _HasPendingSignal() const->bool { return m_hasPendingSignal; }
 	auto _GetPendingFrontier() const->const SubmissionFrontier&;
 	void _CommitWait() noexcept;
 	void _CommitSignal(const SubmissionFrontier& inFrontier) noexcept;
@@ -65,12 +64,13 @@ public:
 	HostFence& operator=(HostFence&&) = delete;
 	~HostFence() = default;
 
+	auto HasUnconsumedSubmission() const noexcept -> bool { return m_ownerCompletion != nullptr; }
+
 	// Registers a one-shot callback for the next submission using this fence.
 	// The previous submission must already have been consumed through DeviceContext.
 	auto AddCallback(Callback inCallback)->HostFence&;
 
 private:
-	void _PrepareForSubmit();
 	auto _CommitSubmit(
 		const std::shared_ptr<SubmissionFrontier>& inOwnerCompletion,
 		size_t inQueueStateIndex,

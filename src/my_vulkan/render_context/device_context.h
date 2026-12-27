@@ -60,6 +60,16 @@ public:
 
 	void EndFrame();
 
+	auto HasActiveFrame() const noexcept -> bool { return m_frameActive; }
+	auto HasPendingRecordings(QueueFamilyType inQueue) const -> bool
+	{
+		return !m_queueRecordingStates[_GetQueueIndex(inQueue)].pendingRecordings.empty();
+	}
+	auto OwnsPendingSignal(const QueueDependency& inDependency) const -> bool
+	{
+		return m_uptrCommandQueueManager->OwnsPendingSignal(inDependency);
+	}
+
 	// Dispatches recording and returns immediately. Requests stay ordered per queue.
 	void CommitCommandsToQueue(QueueFamilyType inQueue, std::vector<CommandBuffer> inBuffers);
 

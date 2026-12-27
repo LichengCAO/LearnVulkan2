@@ -39,17 +39,10 @@ auto HostFence::AddCallback(Callback inCallback)->HostFence&
 {
 	CHECK_TRUE(static_cast<bool>(inCallback), "Completion callback is empty!");
 	CHECK_TRUE(
-		!m_ownerCompletion,
+		!HasUnconsumedSubmission(),
 		"Cannot add a callback while the previous submission is unconsumed!");
 	m_callbacks.push_back(std::move(inCallback));
 	return *this;
-}
-
-void HostFence::_PrepareForSubmit()
-{
-	CHECK_TRUE(
-		!m_ownerCompletion,
-		"Host fence is still bound to an unconsumed submission!");
 }
 
 auto HostFence::_CommitSubmit(
@@ -219,10 +212,8 @@ void SubmissionManager::Submit(
 	SubmitInfo inSubmitInfo)
 {
 	auto [queueStateIndex, state] = _GetQueueState(inQueueFamilyType);
-	if (inSubmitInfo.m_completionFence != nullptr)
-	{
-		inSubmitInfo.m_completionFence->_PrepareForSubmit();
-	}
+	CHECK_TRUE(inSubmitInfo.m_completionFence == nullptr || !inSubmitInfo.m_completionFence->HasUnconsumedSubmission(),
+		"Host fence is still bound to an unconsumed submission!");
 
 	std::vector<PreparedDependency> preparedDependencies;
 	SubmissionFrontier submissionFrontier = state.tailFrontier;
@@ -249,10 +240,10 @@ void SubmissionManager::Submit(
 		}
 		else
 		{
-			CHECK_TRUE(!entry.dependency->_HasPendingSignal(),
+			CHECK_TRUE(!entry.dependency->HasPendingSignal(),
 				"A pending queue dependency must be waited before it can be signaled again!");
 			CHECK_TRUE(
-				m_dependencySemaphores.find(entry.dependency) == m_dependencySemaphores.end(),
+				!OwnsPendingSignal(*entry.dependency),
 				"Queue dependency semaphore mapping is inconsistent!");
 		}
 		if (entry.useSignal)

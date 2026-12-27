@@ -16,6 +16,7 @@
 #include <variant>
 #endif
 
+#include <algorithm>
 #include <cstdlib>
 #include <exception>
 #include <set>
@@ -167,6 +168,19 @@ struct ResourceSubmissionTestProbe
         for (uint32_t i = 0; i < inImageCount; ++i)
             graphTrace->Record(inBuffer, {inImages[i], inSrcStage, inDstStage});
     }
+
+    struct GraphTraceScope
+    {
+        GraphSubmissionTrace trace;
+        PFN_vkCmdPipelineBarrier barrier = std::exchange(vkCmdPipelineBarrier, _CaptureGraphBarrier);
+
+        GraphTraceScope() { graphTrace = &trace; }
+        ~GraphTraceScope()
+        {
+            graphTrace = nullptr;
+            vkCmdPipelineBarrier = barrier;
+        }
+    };
 #endif
 
     struct PreparationStop final : std::runtime_error
@@ -473,6 +487,201 @@ struct ResourceSubmissionTestProbe
     };
 
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
+    static void _CheckGraphPreflightRejected(RenderGraphInstance& inInstance,
+        const RenderGraphInstance::ExecuteInfo& inExecute, const size_t& inPassCalls)
+    {
+        const size_t passCalls = inPassCalls;
+        const size_t submits = activeHooks->submitCount;
+        const size_t waits = activeHooks->waitCount;
+        const size_t idles = activeHooks->idleCount;
+        bool rejected = false;
+        try { inInstance.Execute(inExecute); }
+        catch (const std::runtime_error&) { rejected = true; }
+        CHECK_TRUE(rejected && inPassCalls == passCalls && activeHooks->submitCount == submits &&
+            activeHooks->waitCount == waits && activeHooks->idleCount == idles,
+            "Graph preflight must reject without entering a pass, submitting commands or waiting!");
+    }
+
+    static void RenderGraphPreflightsContextAndFences()
+    {
+        for (const bool useGraphics : {true, false})
+        {
+            int destroyed = 0;
+            HookScope hooks(destroyed);
+            NativeRecordingScope recording({.graphicsFamily = GRAPHICS_FAMILY, .graphicsAndComputeFamily = COMPUTE_FAMILY});
+            std::array<VkCommandBuffer, 2> callerCommands{};
+            auto context = _Context();
+            auto other = _Context();
+
+            RenderGraph graph;
+            RenderGraph::ComputePassInfo compute;
+            compute.SetNeverCull();
+            graph.AddPass("compute", compute);
+            if (useGraphics)
+            {
+                RenderGraph::GraphicsPassInfo graphics;
+                graphics.SetNeverCull();
+                graph.AddPass("graphics", graphics);
+                graph.AddExtraPassDependency("graphics", "compute");
+            }
+            graph.Build();
+            RenderGraphInstance instance(graph);
+            HostFence graphicsFence, computeFence;
+            RenderGraphInstance::ExecuteInfo execute;
+            execute.SetDeviceContext(*context);
+            execute.SetComputeCompletionFence(computeFence);
+            size_t passCalls = 0;
+            RenderGraphInstance::PassInfo pass;
+            pass.SetProcess([&](RenderGraphInstance::ExecutionContext&) { ++passCalls; });
+            execute.SetUpPass("compute", pass);
+            if (useGraphics)
+            {
+                execute.SetGraphicsCompletionFence(graphicsFence);
+                execute.SetUpPass("graphics", pass);
+            }
+
+            _CheckGraphPreflightRejected(instance, execute, passCalls);
+            context->StartFrame();
+            const auto commit = [&](QueueFamilyType queue, size_t index)
+            {
+                std::vector<CommandBuffer> commands(1);
+                commands.front().AppendCommand([&, index](VkCommandBuffer inBuffer) { callerCommands[index] = inBuffer; });
+                context->CommitCommandsToQueue(queue, std::move(commands));
+            };
+            const auto submitOriginal = [&](QueueFamilyType queue, size_t index)
+            {
+                context->SubmitQueue(queue, {});
+                CHECK_TRUE(callerCommands[index] != VK_NULL_HANDLE &&
+                    hooks.state.lastCommands == std::vector{callerCommands[index]},
+                    "Submitting the caller's queue must still submit its original recording!");
+            };
+
+            commit(QueueFamilyType::GRAPHICS, 0);
+            if (useGraphics)
+            {
+                _CheckGraphPreflightRejected(instance, execute, passCalls);
+                submitOriginal(QueueFamilyType::GRAPHICS, 0);
+                commit(QueueFamilyType::COMPUTE, 1);
+                _CheckGraphPreflightRejected(instance, execute, passCalls);
+                submitOriginal(QueueFamilyType::COMPUTE, 1);
+
+                other->StartFrame();
+                other->SubmitQueue(QueueFamilyType::TRANSFER, SubmissionSyncInfo{}.SetFence(graphicsFence));
+                _CheckGraphPreflightRejected(instance, execute, passCalls);
+                other->Wait(graphicsFence);
+                other->EndFrame();
+
+                context->SubmitQueue(QueueFamilyType::TRANSFER, SubmissionSyncInfo{}.SetFence(computeFence));
+                _CheckGraphPreflightRejected(instance, execute, passCalls);
+                context->Wait(computeFence);
+            }
+
+            const size_t expectedSubmits = useGraphics ? 2 : 1;
+            const size_t submits = hooks.state.submitCount;
+            const size_t waits = hooks.state.waitCount;
+            instance.Execute(execute);
+            CHECK_TRUE(passCalls == expectedSubmits && hooks.state.submitCount == submits + expectedSubmits &&
+                hooks.state.lastCommands.empty() && hooks.state.waitCount == waits && hooks.state.idleCount == 0,
+                "Graph retry must submit only its own work on its used roles without waiting!");
+            if (useGraphics) context->Wait(graphicsFence);
+            else submitOriginal(QueueFamilyType::GRAPHICS, 0);
+            context->Wait(computeFence);
+            context->EndFrame();
+        }
+    }
+
+    static void RenderGraphPreflightsExternalBuffersAndDependencies()
+    {
+        ClasBufferTestFixture::Run([]
+        {
+            int destroyed = 0;
+            HookScope hooks(destroyed);
+            NativeRecordingScope recording({.graphicsFamily = GRAPHICS_FAMILY, .graphicsAndComputeFamily = COMPUTE_FAMILY});
+            GraphTraceScope trace;
+
+            static constexpr VkDeviceSize requiredSize = 256;
+            static constexpr VkBufferUsageFlags declaredUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            static constexpr VkBufferUsageFlags usedUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            RenderGraph graph;
+            RenderGraph::BufferInfo external;
+            external.SetAsExternal(RenderGraph::QueueType::COMPUTE);
+            external.SetSize(requiredSize);
+            external.AddUsage(declaredUsage);
+            graph.AddBuffer("external", external);
+            RenderGraph::GraphicsPassInfo producer;
+            producer.SetNeverCull();
+            graph.AddPass("producer", producer);
+            RenderGraph::ComputePassInfo consumer;
+            consumer.SetNeverCull();
+            consumer.AddDescriptorStorageBuffer("external", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                RenderGraph::AccessMode::Read);
+            graph.AddPass("consumer", consumer);
+            graph.AddExtraPassDependency("producer", "consumer");
+            graph.Build();
+
+            Buffer uncreated, valid;
+            valid.Create(BufferCreateInfo{}.SetBufferSize(requiredSize * 2).SetBufferUsage(declaredUsage | usedUsage));
+            auto context = _Context();
+            auto other = _Context();
+            context->StartFrame();
+            other->StartFrame();
+            RenderGraphInstance instance(graph);
+            HostFence graphicsFence, computeFence;
+            RenderGraphInstance::ExecuteInfo execute;
+            execute.SetDeviceContext(*context);
+            execute.SetGraphicsCompletionFence(graphicsFence);
+            execute.SetComputeCompletionFence(computeFence);
+            size_t passCalls = 0;
+            RenderGraphInstance::PassInfo pass;
+            pass.SetProcess([&](RenderGraphInstance::ExecutionContext&) { ++passCalls; });
+            execute.SetUpPass("producer", pass);
+            execute.SetUpPass("consumer", pass);
+
+            const auto bind = [&](Buffer& inBuffer, QueueDependency* inAcquire = nullptr, QueueDependency* inRelease = nullptr)
+            {
+                auto bound = execute;
+                bound.SetUpExternalBuffer("external", {.pBuffer = &inBuffer,
+                    .pAcquireDependency = inAcquire, .pReleaseDependency = inRelease});
+                return bound;
+            };
+            _CheckGraphPreflightRejected(instance, bind(uncreated), passCalls);
+            for (const auto [size, usage] : {std::pair{requiredSize, declaredUsage},
+                std::pair{requiredSize, usedUsage}, std::pair{requiredSize / 2, declaredUsage | usedUsage}})
+            {
+                Buffer invalid;
+                invalid.Create(BufferCreateInfo{}.SetBufferSize(size).SetBufferUsage(usage));
+                _CheckGraphPreflightRejected(instance, bind(invalid), passCalls);
+            }
+
+            QueueDependency dependency;
+            const auto acquire = bind(valid, &dependency);
+            _CheckGraphPreflightRejected(instance, acquire, passCalls);
+            other->SubmitQueue(QueueFamilyType::TRANSFER, SubmissionSyncInfo{}.AddSignalQueueDependency(dependency));
+            const auto foreignSignal = hooks.state.lastSignals;
+            _CheckGraphPreflightRejected(instance, acquire, passCalls);
+            other->SubmitQueue(QueueFamilyType::TRANSFER, SubmissionSyncInfo{}.AddWaitQueueDependency(dependency));
+            CHECK_TRUE(foreignSignal.size() == 1 && hooks.state.lastWaits == foreignSignal,
+                "The foreign context must still be able to consume its own external signal!");
+
+            context->SubmitQueue(QueueFamilyType::TRANSFER, SubmissionSyncInfo{}.AddSignalQueueDependency(dependency));
+            const auto originalSignal = hooks.state.producerSignal;
+            _CheckGraphPreflightRejected(instance, bind(valid, nullptr, &dependency), passCalls);
+            const size_t submits = hooks.state.submitCount;
+            instance.Execute(bind(valid, &dependency, &dependency));
+            const bool waitedAndSignaled = std::ranges::find(hooks.state.lastWaits, originalSignal) != hooks.state.lastWaits.end() &&
+                hooks.state.lastSignals.size() == 1 && hooks.state.lastSignals.front() != originalSignal;
+            const auto graphSignal = hooks.state.lastSignals;
+            context->SubmitQueue(QueueFamilyType::TRANSFER, SubmissionSyncInfo{}.AddWaitQueueDependency(dependency));
+            CHECK_TRUE(passCalls == 2 && hooks.state.submitCount == submits + 3 && waitedAndSignaled &&
+                hooks.state.lastWaits == graphSignal && hooks.state.waitCount == 0 && hooks.state.idleCount == 0,
+                "Graph retry must consume and replace the same-context signal without waiting for the GPU!");
+            context->Wait(graphicsFence);
+            context->Wait(computeFence);
+            context->EndFrame();
+            other->EndFrame();
+        });
+    }
+
     static void RenderGraphUsesCallerContext(size_t inFailAtSubmit = 0)
     {
         RenderGraph graph;
@@ -866,22 +1075,7 @@ struct ResourceSubmissionTestProbe
             int destroyed = 0;
             HookScope hooks(destroyed);
             NativeRecordingScope recording({.graphicsFamily = GRAPHICS_FAMILY, .graphicsAndComputeFamily = computeFamily});
-            struct TraceScope
-            {
-                GraphSubmissionTrace trace;
-                PFN_vkCmdPipelineBarrier barrier = vkCmdPipelineBarrier;
-
-                TraceScope()
-                {
-                    graphTrace = &trace;
-                    vkCmdPipelineBarrier = _CaptureGraphBarrier;
-                }
-                ~TraceScope()
-                {
-                    graphTrace = nullptr;
-                    vkCmdPipelineBarrier = barrier;
-                }
-            } trace;
+            GraphTraceScope trace;
             ClasBufferTestFixture::Run(test);
         }
     }
@@ -1333,6 +1527,8 @@ void RunResourceSubmissionTests()
     ResourceSubmissionTestProbe::SynchronizationPublicationRollback();
     ResourceSubmissionTestProbe::ConsumerCompletionRecyclesBothAllocators();
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
+    ResourceSubmissionTestProbe::RenderGraphPreflightsContextAndFences();
+    ResourceSubmissionTestProbe::RenderGraphPreflightsExternalBuffersAndDependencies();
     ResourceSubmissionTestProbe::RenderGraphUsesCallerContext();
     ResourceSubmissionTestProbe::RenderGraphResourceSynchronization();
 #endif
