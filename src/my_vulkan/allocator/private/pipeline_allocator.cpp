@@ -1,6 +1,9 @@
 #include "pipeline_allocator.h"
 #include "utility/hash_util.h"
 
+#include <algorithm>
+#include <cstring>
+#include <span>
 #include <type_traits>
 
 namespace
@@ -63,199 +66,176 @@ namespace
 		HashSpecializationInfo(seed, stage.pSpecializationInfo);
 	}
 
-	void HashVertexInputStateCreateInfo(size_t& seed, const VkPipelineVertexInputStateCreateInfo* state)
+	// This binary key is local to the Device. Encode individual scalar values, never
+	// a struct's padding or its temporary pointers. Prefix each variable-length part
+	// with its count, and mark optional values so distinct inputs cannot concatenate
+	// to the same key. Native handle values belong to the Device's caches.
+	struct GraphicsKey
 	{
-		hash_combine(seed, state != nullptr);
-		if (state == nullptr)
+		std::string bytes;
+
+		template<class... T>
+		void Add(const T&... values)
 		{
-			return;
+			static_assert(((std::is_arithmetic_v<T> || std::is_enum_v<T> ||
+				std::is_same_v<T, VkShaderModule> || std::is_same_v<T, VkPipelineLayout> ||
+				std::is_same_v<T, VkRenderPass> || std::is_same_v<T, VkPipeline>) && ...));
+			(bytes.append(reinterpret_cast<const char*>(&values), sizeof(T)), ...);
 		}
 
-		HashEnum(seed, state->sType);
-		HashPNext(seed, state->pNext, "vertex input state create info");
-		hash_combine(seed, state->flags);
-		hash_combine(seed, state->vertexBindingDescriptionCount);
-		for (uint32_t i = 0; i < state->vertexBindingDescriptionCount; i++)
+		template<class T>
+		void Header(const T& info)
 		{
-			hash_combine(seed, state->pVertexBindingDescriptions[i]);
+			CHECK_TRUE(info.pNext == nullptr, "Unsupported graphics pipeline pNext!");
+			Add(info.sType, info.flags);
 		}
 
-		hash_combine(seed, state->vertexAttributeDescriptionCount);
-		for (uint32_t i = 0; i < state->vertexAttributeDescriptionCount; i++)
+		template<class T>
+		auto State(const T* info) -> bool
 		{
-			hash_combine(seed, state->pVertexAttributeDescriptions[i]);
-		}
-	}
-
-	void HashInputAssemblyStateCreateInfo(size_t& seed, const VkPipelineInputAssemblyStateCreateInfo* state)
-	{
-		hash_combine(seed, state != nullptr);
-		if (state == nullptr)
-		{
-			return;
+			Add(info != nullptr);
+			if (!info) return false;
+			Header(*info);
+			return true;
 		}
 
-		HashEnum(seed, state->sType);
-		HashPNext(seed, state->pNext, "input assembly state create info");
-		hash_combine(seed, state->flags);
-		HashEnum(seed, state->topology);
-		HashBool(seed, state->primitiveRestartEnable);
-	}
-
-	void HashTessellationStateCreateInfo(size_t& seed, const VkPipelineTessellationStateCreateInfo* state)
-	{
-		hash_combine(seed, state != nullptr);
-		if (state == nullptr)
+		template<class T>
+		auto Array(uint32_t count, const T* data) -> std::span<const T>
 		{
-			return;
+			CHECK_TRUE(!count || data, "Missing graphics pipeline array!");
+			Add(count);
+			return {data, count};
 		}
 
-		HashEnum(seed, state->sType);
-		HashPNext(seed, state->pNext, "tessellation state create info");
-		hash_combine(seed, state->flags);
-		hash_combine(seed, state->patchControlPoints);
-	}
-
-	void HashViewportStateCreateInfo(size_t& seed, const VkPipelineViewportStateCreateInfo* state)
-	{
-		hash_combine(seed, state != nullptr);
-		if (state == nullptr)
+		void Blob(const void* data, size_t size)
 		{
-			return;
+			CHECK_TRUE(!size || data, "Missing graphics pipeline data!");
+			Add(size);
+			if (size) bytes.append(static_cast<const char*>(data), size);
 		}
 
-		HashEnum(seed, state->sType);
-		HashPNext(seed, state->pNext, "viewport state create info");
-		hash_combine(seed, state->flags);
-		hash_combine(seed, state->viewportCount);
-		for (uint32_t i = 0; i < state->viewportCount && state->pViewports != nullptr; i++)
+		void Stage(const VkPipelineShaderStageCreateInfo& stage)
 		{
-			hash_combine(seed, state->pViewports[i]);
-		}
-		hash_combine(seed, state->scissorCount);
-		for (uint32_t i = 0; i < state->scissorCount && state->pScissors != nullptr; i++)
-		{
-			hash_combine(seed, state->pScissors[i]);
-		}
-	}
+			Header(stage);
+			Add(stage.stage, stage.module);
+			CHECK_TRUE(stage.pName != nullptr, "Missing graphics shader entry point!");
+			Blob(stage.pName, std::strlen(stage.pName));
 
-	void HashRasterizationStateCreateInfo(size_t& seed, const VkPipelineRasterizationStateCreateInfo* state)
-	{
-		hash_combine(seed, state != nullptr);
-		if (state == nullptr)
-		{
-			return;
-		}
-
-		HashEnum(seed, state->sType);
-		HashPNext(seed, state->pNext, "rasterization state create info");
-		hash_combine(seed, state->flags);
-		HashBool(seed, state->depthClampEnable);
-		HashBool(seed, state->rasterizerDiscardEnable);
-		HashEnum(seed, state->polygonMode);
-		hash_combine(seed, state->cullMode);
-		HashEnum(seed, state->frontFace);
-		HashBool(seed, state->depthBiasEnable);
-		hash_combine(seed, state->depthBiasConstantFactor);
-		hash_combine(seed, state->depthBiasClamp);
-		hash_combine(seed, state->depthBiasSlopeFactor);
-		hash_combine(seed, state->lineWidth);
-	}
-
-	void HashMultisampleStateCreateInfo(size_t& seed, const VkPipelineMultisampleStateCreateInfo* state)
-	{
-		hash_combine(seed, state != nullptr);
-		if (state == nullptr)
-		{
-			return;
-		}
-
-		HashEnum(seed, state->sType);
-		HashPNext(seed, state->pNext, "multisample state create info");
-		hash_combine(seed, state->flags);
-		HashEnum(seed, state->rasterizationSamples);
-		HashBool(seed, state->sampleShadingEnable);
-		hash_combine(seed, state->minSampleShading);
-		hash_combine(seed, state->pSampleMask != nullptr);
-		if (state->pSampleMask != nullptr)
-		{
-			const uint32_t sampleMaskCount = (static_cast<uint32_t>(state->rasterizationSamples) + 31) / 32;
-			for (uint32_t i = 0; i < sampleMaskCount; i++)
+			const auto* spec = stage.pSpecializationInfo;
+			Add(spec != nullptr);
+			if (spec)
 			{
-				hash_combine(seed, state->pSampleMask[i]);
+				for (const auto& entry : Array(spec->mapEntryCount, spec->pMapEntries))
+					Add(entry.constantID, entry.offset, entry.size);
+				Blob(spec->pData, spec->dataSize);
 			}
 		}
-		HashBool(seed, state->alphaToCoverageEnable);
-		HashBool(seed, state->alphaToOneEnable);
-	}
 
-	void HashStencilOpState(size_t& seed, const VkStencilOpState& state)
-	{
-		HashEnum(seed, state.failOp);
-		HashEnum(seed, state.passOp);
-		HashEnum(seed, state.depthFailOp);
-		HashEnum(seed, state.compareOp);
-		hash_combine(seed, state.compareMask);
-		hash_combine(seed, state.writeMask);
-		hash_combine(seed, state.reference);
-	}
-
-	void HashDepthStencilStateCreateInfo(size_t& seed, const VkPipelineDepthStencilStateCreateInfo* state)
-	{
-		hash_combine(seed, state != nullptr);
-		if (state == nullptr)
+		void Stencil(const VkStencilOpState& stencil)
 		{
-			return;
+			Add(stencil.failOp, stencil.passOp, stencil.depthFailOp, stencil.compareOp,
+				stencil.compareMask, stencil.writeMask, stencil.reference);
+		}
+	};
+
+	auto MakeGraphicsKey(const VkGraphicsPipelineCreateInfo& info) -> std::string
+	{
+		GraphicsKey key;
+		key.bytes.reserve(512);
+		key.Header(info);
+		for (const auto& stage : key.Array(info.stageCount, info.pStages))
+			key.Stage(stage);
+
+		std::span<const VkDynamicState> dynamicStates;
+		if (const auto* state = info.pDynamicState; key.State(state))
+		{
+			dynamicStates = key.Array(state->dynamicStateCount, state->pDynamicStates);
+			for (auto dynamicState : dynamicStates)
+				key.Add(dynamicState);
+		}
+		const auto dynamic = [dynamicStates](VkDynamicState value) -> bool
+		{
+			return std::find(dynamicStates.begin(), dynamicStates.end(), value) != dynamicStates.end();
+		};
+
+		if (const auto* state = info.pVertexInputState; key.State(state))
+		{
+			for (const auto& b : key.Array(state->vertexBindingDescriptionCount, state->pVertexBindingDescriptions))
+				key.Add(b.binding, b.stride, b.inputRate);
+			for (const auto& a : key.Array(state->vertexAttributeDescriptionCount, state->pVertexAttributeDescriptions))
+				key.Add(a.location, a.binding, a.format, a.offset);
+		}
+		if (const auto* state = info.pInputAssemblyState; key.State(state))
+			key.Add(state->topology, state->primitiveRestartEnable);
+		if (const auto* state = info.pTessellationState; key.State(state))
+			key.Add(state->patchControlPoints);
+
+		if (const auto* state = info.pViewportState; key.State(state))
+		{
+			// With dynamic viewport/scissor only the counts are required.
+			if (dynamic(VK_DYNAMIC_STATE_VIEWPORT) || dynamic(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT))
+				key.Add(state->viewportCount);
+			else
+				for (const auto& v : key.Array(state->viewportCount, state->pViewports))
+					key.Add(v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth);
+
+			if (dynamic(VK_DYNAMIC_STATE_SCISSOR) || dynamic(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT))
+				key.Add(state->scissorCount);
+			else
+				for (const auto& s : key.Array(state->scissorCount, state->pScissors))
+					key.Add(s.offset.x, s.offset.y, s.extent.width, s.extent.height);
+		}
+		if (const auto* state = info.pRasterizationState; key.State(state))
+		{
+			key.Add(state->depthClampEnable, state->rasterizerDiscardEnable, state->polygonMode,
+				state->cullMode, state->frontFace, state->depthBiasEnable, state->depthBiasConstantFactor,
+				state->depthBiasClamp, state->depthBiasSlopeFactor, state->lineWidth);
+		}
+		if (const auto* state = info.pMultisampleState; key.State(state))
+		{
+			key.Add(state->rasterizationSamples, state->sampleShadingEnable, state->minSampleShading,
+				state->alphaToCoverageEnable, state->alphaToOneEnable);
+			if (!dynamic(VK_DYNAMIC_STATE_SAMPLE_MASK_EXT))
+			{
+				key.Add(state->pSampleMask != nullptr);
+				if (state->pSampleMask)
+				{
+					const auto words = (static_cast<uint32_t>(state->rasterizationSamples) + 31u) / 32u;
+					for (auto mask : key.Array(words, state->pSampleMask))
+						key.Add(mask);
+				}
+			}
+		}
+		if (const auto* state = info.pDepthStencilState; key.State(state))
+		{
+			key.Add(state->depthTestEnable, state->depthWriteEnable, state->depthCompareOp,
+				state->depthBoundsTestEnable, state->stencilTestEnable);
+			key.Stencil(state->front);
+			key.Stencil(state->back);
+			key.Add(state->minDepthBounds, state->maxDepthBounds);
+		}
+		if (const auto* state = info.pColorBlendState; key.State(state))
+		{
+			key.Add(state->logicOpEnable, state->logicOp);
+			if (dynamic(VK_DYNAMIC_STATE_COLOR_BLEND_ADVANCED_EXT) && dynamic(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT) &&
+				dynamic(VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT) && dynamic(VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT))
+			{
+				key.Add(state->attachmentCount);
+			}
+			else
+			{
+				for (const auto& a : key.Array(state->attachmentCount, state->pAttachments))
+				{
+					key.Add(a.blendEnable, a.srcColorBlendFactor, a.dstColorBlendFactor, a.colorBlendOp,
+						a.srcAlphaBlendFactor, a.dstAlphaBlendFactor, a.alphaBlendOp, a.colorWriteMask);
+				}
+			}
+			for (float constant : state->blendConstants)
+				key.Add(constant);
 		}
 
-		HashEnum(seed, state->sType);
-		HashPNext(seed, state->pNext, "depth stencil state create info");
-		hash_combine(seed, state->flags);
-		HashBool(seed, state->depthTestEnable);
-		HashBool(seed, state->depthWriteEnable);
-		HashEnum(seed, state->depthCompareOp);
-		HashBool(seed, state->depthBoundsTestEnable);
-		HashBool(seed, state->stencilTestEnable);
-		HashStencilOpState(seed, state->front);
-		HashStencilOpState(seed, state->back);
-		hash_combine(seed, state->minDepthBounds);
-		hash_combine(seed, state->maxDepthBounds);
-	}
-
-	void HashColorBlendAttachmentState(size_t& seed, const VkPipelineColorBlendAttachmentState& state)
-	{
-		HashBool(seed, state.blendEnable);
-		HashEnum(seed, state.srcColorBlendFactor);
-		HashEnum(seed, state.dstColorBlendFactor);
-		HashEnum(seed, state.colorBlendOp);
-		HashEnum(seed, state.srcAlphaBlendFactor);
-		HashEnum(seed, state.dstAlphaBlendFactor);
-		HashEnum(seed, state.alphaBlendOp);
-		hash_combine(seed, state.colorWriteMask);
-	}
-
-	void HashColorBlendStateCreateInfo(size_t& seed, const VkPipelineColorBlendStateCreateInfo* state)
-	{
-		hash_combine(seed, state != nullptr);
-		if (state == nullptr)
-		{
-			return;
-		}
-
-		HashEnum(seed, state->sType);
-		HashPNext(seed, state->pNext, "color blend state create info");
-		hash_combine(seed, state->flags);
-		HashBool(seed, state->logicOpEnable);
-		HashEnum(seed, state->logicOp);
-		hash_combine(seed, state->attachmentCount);
-		for (uint32_t i = 0; i < state->attachmentCount; i++)
-		{
-			HashColorBlendAttachmentState(seed, state->pAttachments[i]);
-		}
-		for (float constant : state->blendConstants)
-		{
-			hash_combine(seed, constant);
-		}
+		key.Add(info.layout, info.renderPass, info.subpass, info.basePipelineHandle, info.basePipelineIndex);
+		return std::move(key.bytes);
 	}
 
 	void HashDynamicStateCreateInfo(size_t& seed, const VkPipelineDynamicStateCreateInfo* state)
@@ -274,39 +254,6 @@ namespace
 		{
 			HashEnum(seed, state->pDynamicStates[i]);
 		}
-	}
-
-	uint64_t HashGraphicsPipelineCreateInfo(const VkGraphicsPipelineCreateInfo& createInfo)
-	{
-		size_t result = 0;
-
-		HashEnum(result, createInfo.sType);
-		HashPNext(result, createInfo.pNext, "graphics pipeline create info");
-		hash_combine(result, createInfo.flags);
-
-		hash_combine(result, createInfo.stageCount);
-		for (uint32_t i = 0; i < createInfo.stageCount; i++)
-		{
-			HashShaderStageCreateInfo(result, createInfo.pStages[i]);
-		}
-
-		HashVertexInputStateCreateInfo(result, createInfo.pVertexInputState);
-		HashInputAssemblyStateCreateInfo(result, createInfo.pInputAssemblyState);
-		HashTessellationStateCreateInfo(result, createInfo.pTessellationState);
-		HashViewportStateCreateInfo(result, createInfo.pViewportState);
-		HashRasterizationStateCreateInfo(result, createInfo.pRasterizationState);
-		HashMultisampleStateCreateInfo(result, createInfo.pMultisampleState);
-		HashDepthStencilStateCreateInfo(result, createInfo.pDepthStencilState);
-		HashColorBlendStateCreateInfo(result, createInfo.pColorBlendState);
-		HashDynamicStateCreateInfo(result, createInfo.pDynamicState);
-
-		hash_combine(result, createInfo.layout);
-		hash_combine(result, createInfo.renderPass);
-		hash_combine(result, createInfo.subpass);
-		hash_combine(result, createInfo.basePipelineHandle);
-		hash_combine(result, createInfo.basePipelineIndex);
-
-		return static_cast<uint64_t>(result);
 	}
 
 	uint64_t HashComputePipelineCreateInfo(const VkComputePipelineCreateInfo& createInfo)
@@ -433,11 +380,13 @@ auto GraphicsPipelineAllocator::AllocateGraphicsPipelineWithResult(
 	VkPipelineCache inCache) -> std::pair<VkPipeline, VkResult>
 {
 	CHECK_TRUE(m_vkDevice != VK_NULL_HANDLE, "Graphics pipeline allocator is not created!");
-	const uint64_t hash = HashGraphicsPipelineCreateInfo(inCreateInfo);
-	const auto iter = m_mapHashToVkPipeline.find(hash);
-	if (iter != m_mapHashToVkPipeline.end())
+	auto key = MakeGraphicsKey(inCreateInfo);
+	const uint64_t hash = std::hash<std::string>{}(key) & m_hashMask;
+	const auto [first, last] = m_entries.equal_range(hash);
+	for (auto it = first; it != last; ++it)
 	{
-		return { iter->second, VK_SUCCESS };
+		if (it->second.key == key)
+			return { it->second.pipeline, VK_SUCCESS };
 	}
 
 	VkPipeline pipeline = VK_NULL_HANDLE;
@@ -447,7 +396,15 @@ auto GraphicsPipelineAllocator::AllocateGraphicsPipelineWithResult(
 		return { VK_NULL_HANDLE, result };
 	}
 
-	m_mapHashToVkPipeline.emplace(hash, pipeline);
+	try
+	{
+		m_entries.emplace(hash, CacheEntry{ std::move(key), pipeline });
+	}
+	catch (...)
+	{
+		vkDestroyPipeline(m_vkDevice, pipeline, nullptr);
+		throw;
+	}
 	return { pipeline, VK_SUCCESS };
 }
 
@@ -461,7 +418,7 @@ auto GraphicsPipelineAllocator::AllocateGraphicsPipeline(
 	return pipeline;
 }
 
-bool GraphicsPipelineAllocator::FreeGraphicsPipeline(VkPipeline& inoutPipeline)
+auto GraphicsPipelineAllocator::FreeGraphicsPipeline(VkPipeline& inoutPipeline) -> bool
 {
 	if (!HasGraphicsPipeline(inoutPipeline))
 	{
@@ -472,16 +429,16 @@ bool GraphicsPipelineAllocator::FreeGraphicsPipeline(VkPipeline& inoutPipeline)
 	return true;
 }
 
-bool GraphicsPipelineAllocator::HasGraphicsPipeline(VkPipeline inPipeline) const
+auto GraphicsPipelineAllocator::HasGraphicsPipeline(VkPipeline inPipeline) const -> bool
 {
 	if (inPipeline == VK_NULL_HANDLE)
 	{
 		return false;
 	}
 
-	for (const auto& [hash, pipeline] : m_mapHashToVkPipeline)
+	for (const auto& [hash, entry] : m_entries)
 	{
-		if (pipeline == inPipeline)
+		if (entry.pipeline == inPipeline)
 		{
 			return true;
 		}
@@ -494,16 +451,16 @@ void GraphicsPipelineAllocator::Destroy()
 {
 	if (m_vkDevice != VK_NULL_HANDLE)
 	{
-		for (auto& [hash, pipeline] : m_mapHashToVkPipeline)
+		for (const auto& [hash, entry] : m_entries)
 		{
-			if (pipeline != VK_NULL_HANDLE)
+			if (entry.pipeline != VK_NULL_HANDLE)
 			{
-				vkDestroyPipeline(m_vkDevice, pipeline, nullptr);
+				vkDestroyPipeline(m_vkDevice, entry.pipeline, nullptr);
 			}
 		}
 	}
 
-	m_mapHashToVkPipeline.clear();
+	m_entries.clear();
 	m_vkDevice = VK_NULL_HANDLE;
 }
 

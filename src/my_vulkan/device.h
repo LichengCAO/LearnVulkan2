@@ -406,6 +406,9 @@ public:
 
 	VkResult GetPipelineCacheData(VkPipelineCache inPipelineCache, std::vector<char>& outCacheData);
 
+	// Synchronous. Callers serialize access to the supplied VkPipelineCache and,
+	// with null allocation callbacks, the Device graphics pipeline cache, including
+	// DestroyPipeline lookups and teardown. The latter cache owns the returned handle.
 	VkPipeline CreateGraphicsPipeline(
 		const VkGraphicsPipelineCreateInfo& inCreateInfo,
 		VkPipelineCache inCache = VK_NULL_HANDLE,

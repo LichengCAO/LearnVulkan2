@@ -870,6 +870,35 @@ destroyed. Program creation/destruction does not wait for the GPU, enqueue work
 or change command recording, submission or resource retention. Complete native
 uses before destroying the Program and before Device/cache teardown.
 
+## Graphics pipeline cache
+
+`MyDevice::CreateGraphicsPipeline` with null allocation callbacks returns a
+borrowed pipeline. The Device's graphics allocator owns each successful native
+creation until cache teardown. For a cached handle, `DestroyPipeline` leaves
+the native pipeline in the cache and the caller's handle value unchanged.
+Custom allocation callbacks bypass this cache.
+
+The allocator uses a 64-bit hash to select candidates and compares the entire
+owned key before reusing a handle. The key captures shader stages, entry names,
+specialization maps and data, fixed-function and dynamic state, flags, layout,
+render pass, subpass and base pipeline inputs. Array order and scalar bit
+patterns are significant, so equivalent Vulkan encodings can occupy separate
+entries. Dynamic viewports and scissors omit their ignored arrays.
+
+Native handles identify objects by value. Callers must prevent handle reuse for
+different objects while those values identify cached inputs. Device-owned
+modules, layouts and render passes live through pipeline cache teardown.
+Caller arrays, strings and structures need only remain stable through the
+synchronous call. Non-null graphics
+`pNext` chains, including those on nested states and stages, are unsupported
+and rejected before lookup.
+
+Callers externally synchronize graphics pipeline creation and lookup with all
+other accesses to that cache, including release probes and teardown. They also
+synchronize all accesses to any supplied `VkPipelineCache`. It assists native
+creation on a miss and is independent of pipeline identity. The allocator
+provides no locking, submission or GPU wait. Complete GPU uses before teardown.
+
 ## Graphics and RayTracing programs
 
 Create with `device.CreateGraphicsShaderProgram(program, finalizedInfo)` or

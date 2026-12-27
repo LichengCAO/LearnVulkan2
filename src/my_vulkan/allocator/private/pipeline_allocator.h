@@ -4,25 +4,37 @@
 class GraphicsPipelineAllocator final
 {
 private:
+	struct CacheEntry final
+	{
+		std::string key;
+		VkPipeline pipeline;
+	};
+
 	VkDevice m_vkDevice = VK_NULL_HANDLE;
-	std::unordered_map<uint64_t, VkPipeline> m_mapHashToVkPipeline;
+	std::unordered_multimap<uint64_t, CacheEntry> m_entries;
+
+	// Only tests override the mask, before the first lookup, to force hash collisions.
+	friend struct GraphicsPipelineAllocatorTestAccess;
+	uint64_t m_hashMask = UINT64_MAX;
 
 public:
 	GraphicsPipelineAllocator() = default;
 	GraphicsPipelineAllocator(const GraphicsPipelineAllocator&) = delete;
-	GraphicsPipelineAllocator& operator=(const GraphicsPipelineAllocator&) = delete;
+	auto operator=(const GraphicsPipelineAllocator&) -> GraphicsPipelineAllocator& = delete;
 	~GraphicsPipelineAllocator();
 
 	void Create(VkDevice inDevice);
 	auto IsCreated() const noexcept -> bool { return m_vkDevice != VK_NULL_HANDLE; }
+	// Callers synchronize all accesses to this cache and the supplied VkPipelineCache.
+	// Creation is synchronous. Returned handles are borrowed until Destroy().
 	auto AllocateGraphicsPipelineWithResult(
 		const VkGraphicsPipelineCreateInfo& inCreateInfo,
 		VkPipelineCache inCache) -> std::pair<VkPipeline, VkResult>;
 	auto AllocateGraphicsPipeline(
 		const VkGraphicsPipelineCreateInfo& inCreateInfo,
 		VkPipelineCache inCache) -> VkPipeline;
-	bool FreeGraphicsPipeline(VkPipeline& inoutPipeline);
-	bool HasGraphicsPipeline(VkPipeline inPipeline) const;
+	auto FreeGraphicsPipeline(VkPipeline& inoutPipeline) -> bool;
+	auto HasGraphicsPipeline(VkPipeline inPipeline) const -> bool;
 	void Destroy();
 };
 
