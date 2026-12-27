@@ -111,7 +111,7 @@ clusterBBox.hi += bloat;</code></pre>
 <tr><td>RT pipeline</td><td>在 <code>Finalize()</code> 前设置 <code>CustomizeAllowClusterAccelerationStructure(true)</code>，再创建用于追踪这些结构的 Program。</td></tr>
 </tbody></table>
 <p>任务可由 GPU 生成，也可通过各任务类型的 <code>CommitToDeviceInline</code> 从 CPU 上传。通过 <code>SetArgumentAddress</code> 和 <code>SetScratchAddress</code> 绑定任务和临时存储。可选的 <code>CustomizeOperationCountAddress</code> 指向 GPU 实际任务数，生产者保证其不超过 <code>maxCount</code>，消费者只读取本次生成的有效前缀。省略计数地址时，所有 <code>maxCount</code> 条记录都必须有效。</p>
-<p>BLAS 构建读取 CLAS 地址表，该表需保留到构建读取完成。底层 CLAS 存储需保留到所有引用它的 BLAS 最后一次 GPU 使用完成，包括经 TLAS 的遍历。模板存储保留到最后一次依赖它的实例化或模板查询完成。任务、顶点和 scratch 各自保留到其最后一个 GPU 消费者完成。<a href="../docs/acceleration_structures.md#building-and-instantiating-templates">RHI 示例</a> · <a href="../docs/resource_lifetimes.md#cluster-acceleration-structure-batches">资源生命周期</a>。</p>
+<p>BLAS 构建读取 CLAS 地址表，该表需保留到构建读取完成。底层 CLAS 存储需保留到所有引用它的 BLAS 最后一次 GPU 使用完成，包括经 TLAS 的遍历。模板存储保留到最后一次依赖它的实例化或模板查询完成。任务、顶点和 scratch 各自保留到其最后一个 GPU 消费者完成。<a href="../../docs/acceleration_structures.md#building-and-instantiating-templates">RHI 示例</a> · <a href="../../docs/resource_lifetimes.md#cluster-acceleration-structure-batches">资源生命周期</a>。</p>
 </section>
 
 <section id="practice"><h2>6. 两个检查，再做一次示例实验</h2>

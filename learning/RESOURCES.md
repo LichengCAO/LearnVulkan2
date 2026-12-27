@@ -16,7 +16,7 @@
   使用范围：任务类型、scratch、GPU count、输入与输出的同步及 Buffer usage。
 - [操作模式](https://docs.vulkan.org/refpages/latest/refpages/source/VkClusterAccelerationStructureOpModeNV.html)。
   使用范围：区分 COMPUTE_SIZES、IMPLICIT_DESTINATIONS 与 EXPLICIT_DESTINATIONS。
-- [本仓库的资源生命周期](docs/resource_lifetimes.md#cluster-acceleration-structure-batches)。
+- [本仓库的资源生命周期](../docs/resource_lifetimes.md#cluster-acceleration-structure-batches)。
   使用范围：容量与对齐查询、调用方存储、借用地址、GPU 有效前缀以及模板、地址表和 CLAS 的生命周期。
 
 - [Microsoft：CLAS / PTLAS preview](https://devblogs.microsoft.com/directx/clas-ptlas-preview/)。
