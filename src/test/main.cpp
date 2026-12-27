@@ -4,8 +4,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include "my_vulkan/render_context/private/submission_manager.h"
 #include "utility/task_scheduler.h"
 #include "utility/utils.h"
@@ -735,8 +737,9 @@ namespace
 			"Storage-to-sampled barrier must preserve the precise shader scopes and layout transition!");
 	}
 
-	void AddSampledMipPasses(RenderGraph& graph, uint32_t levelCount, bool addSecondReader)
+	void TestRenderGraphMultiReaderLayoutBaseline()
 	{
+		RenderGraph graph;
 		RenderGraph::ImageInfo image;
 		image.CustomizeMipLevels(2);
 		image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -747,24 +750,15 @@ namespace
 		writer.AddStorageImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, mip1);
 		graph.AddPass("write", writer);
 
-		auto sampledRange = mip1;
-		sampledRange.levelCount = levelCount;
 		RenderGraph::GraphicsPassInfo reader;
 		reader.SetNeverCull();
-		reader.AddSampledImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, sampledRange);
+		reader.AddSampledImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, mip1);
 		graph.AddPass("read", reader);
-		if (addSecondReader)
-			graph.AddPass("read_again", reader);
-	}
+		graph.AddPass("read_again", reader);
 
-	void TestRenderGraphMultiReaderLayoutBaseline()
-	{
-		RenderGraph graph;
-		AddSampledMipPasses(graph, 1, true);
 		const auto& plan = graph.Build();
 		const auto color = plan.GetImageIndex("color");
-		const auto writer = plan.GetPassIndex("write");
-		const RenderGraph::ImageSubresourceRange mip1(1, 0);
+		const auto writerIndex = plan.GetPassIndex("write");
 		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 		bool writerScheduled = false;
 		uint32_t readersScheduled = 0;
@@ -789,7 +783,7 @@ namespace
 				}
 				for (const auto pass : group.passes)
 				{
-					if (pass == writer)
+					if (pass == writerIndex)
 					{
 						CHECK_TRUE(layout == VK_IMAGE_LAYOUT_GENERAL, "Storage write must start in GENERAL!");
 						writerScheduled = true;
@@ -806,51 +800,199 @@ namespace
 		CHECK_TRUE(readersScheduled == 2, "Both sampled readers must be scheduled!");
 	}
 
-	void TestRenderGraphRemainingMipBaseline()
+	void TestRenderGraphRemainingImageSubresources()
 	{
-		const RenderGraph::ImageSubresourceRange mip1(1, 0);
-		for (const uint32_t levelCount : std::array<uint32_t, 3>{1, 0, VK_REMAINING_MIP_LEVELS})
+		struct ExpectedCell
+		{
+			RenderGraph::ImageSubresourceRange range;
+			uint32_t writer;
+			bool hasInitialBarrier = false;
+			bool hasReadBarrier = false;
+		};
+
+		RenderGraph::ImageSubresourceRange expectedReadRange(1, 2);
+		expectedReadRange.levelCount = 3;
+		expectedReadRange.layerCount = 2;
+		const std::array<std::pair<uint32_t, uint32_t>, 5> countModes{{
+			{3, 2},
+			{0, 0},
+			{VK_REMAINING_MIP_LEVELS, VK_REMAINING_ARRAY_LAYERS},
+			{0, VK_REMAINING_ARRAY_LAYERS},
+			{VK_REMAINING_MIP_LEVELS, 0},
+		}};
+		for (const auto& [levelCount, layerCount] : countModes)
 		{
 			RenderGraph graph;
-			AddSampledMipPasses(graph, levelCount, false);
+			RenderGraph::ImageInfo image;
+			image.CustomizeMipLevels(4);
+			image.CustomizeArrayLayers(4);
+			graph.AddImage("color", image);
+
+			auto readRange = expectedReadRange;
+			readRange.levelCount = levelCount;
+			readRange.layerCount = layerCount;
+			RenderGraph::GraphicsPassInfo readPass;
+			readPass.SetNeverCull();
+			readPass.AddSampledImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, readRange);
+			graph.AddPass("read", readPass);
+
+			auto addWriter = [&](const std::string& name, const RenderGraph::ImageSubresourceRange& range)
+			{
+				RenderGraph::GraphicsPassInfo writePass;
+				writePass.AddStorageImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, range);
+				graph.AddPass(name, writePass);
+			};
+			RenderGraph::ImageSubresourceRange firstWriterRange(1, 2);
+			firstWriterRange.levelCount = 2;
+			addWriter("write_first_mips", firstWriterRange);
+			addWriter("write_last_mip", {3, 2});
+			RenderGraph::ImageSubresourceRange secondLayerRange(1, 3);
+			secondLayerRange.levelCount = levelCount;
+			addWriter("write_second_layer", secondLayerRange);
+			addWriter("write_unused_mip", {0, 2});
+			addWriter("write_unused_layer", {1, 1});
+
 			const auto& plan = graph.Build();
 			const auto color = plan.GetImageIndex("color");
 			const auto reader = plan.GetPassIndex("read");
-			bool writerScheduled = false;
-			bool readerScheduled = false;
-			bool hasMip1Transition = false;
+			const auto firstMipWriter = plan.GetPassIndex("write_first_mips");
+			const auto lastMipWriter = plan.GetPassIndex("write_last_mip");
+			const auto secondLayerWriter = plan.GetPassIndex("write_second_layer");
+			CHECK_TRUE(plan.GetPass(reader).imageUsages.at(0).subresourceRange == expectedReadRange,
+				"Image access must keep the bases and use concrete counts for the remaining mip levels and layers!");
+			const auto state = plan.GetImageAccessState(reader, color, readRange);
+			CHECK_TRUE(state.reads && !state.writes && state.access == VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+				"State queries must accept the same count modes as pass declarations!");
+			auto invalidQuery = readRange;
+			invalidQuery.levelCount = expectedReadRange.levelCount + 1;
+			ExpectThrows([&] { plan.GetImageAccessState(reader, color, invalidQuery); },
+				"subresource mip range is out of bounds");
+
+			std::array cells{
+				ExpectedCell{{1, 2}, firstMipWriter},
+				ExpectedCell{{2, 2}, firstMipWriter},
+				ExpectedCell{{3, 2}, lastMipWriter},
+				ExpectedCell{{1, 3}, secondLayerWriter},
+				ExpectedCell{{2, 3}, secondLayerWriter},
+				ExpectedCell{{3, 3}, secondLayerWriter},
+			};
+			std::vector<uint32_t> scheduledPasses;
 			for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
 			{
-				for (const auto& group : plan.GetSubmitBatch(i).graphicsGroups)
+				plan.GetSubmitBatch(i).ForEachGroup([&](const auto& group)
 				{
+					scheduledPasses.insert(scheduledPasses.end(), group.passes.begin(), group.passes.end());
 					for (const auto& barrier : group.prologueBarriers)
 					{
-						if (barrier.image != color || barrier.after != reader || barrier.subresourceRange != mip1)
-							continue;
-						const auto masks = plan.GetBarrierMasks(barrier);
-						hasMip1Transition |= masks.oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
-							masks.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+						const auto cell = std::find_if(cells.begin(), cells.end(), [&](const auto& expected)
+						{
+							return expected.range == barrier.subresourceRange;
+						});
+						CHECK_TRUE(barrier.image == color && cell != cells.end(),
+							"Each barrier must target exactly one selected mip/layer cell!");
+						if (barrier.before == RenderGraph::INVALID_INDEX)
+						{
+							CHECK_TRUE(barrier.after == cell->writer && !cell->hasInitialBarrier,
+								"Each cell must have one initial barrier for its writer!");
+							cell->hasInitialBarrier = true;
+						}
+						else
+						{
+							CHECK_TRUE(barrier.before == cell->writer && barrier.after == reader && !cell->hasReadBarrier,
+								"Each cell must have one read barrier from its own writer!");
+							const auto masks = plan.GetBarrierMasks(barrier);
+							CHECK_TRUE(masks.oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
+								masks.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+								"The sampled barrier must transition its cell from GENERAL to SHADER_READ_ONLY_OPTIMAL!");
+							cell->hasReadBarrier = true;
+						}
 					}
-					for (const auto pass : group.passes)
-					{
-						writerScheduled |= plan.GetPass(pass).name == "write";
-						readerScheduled |= pass == reader;
-					}
-				}
+				});
 			}
-			CHECK_TRUE(readerScheduled, "The never-cull sampled reader must be scheduled!");
-			if (levelCount == VK_REMAINING_MIP_LEVELS)
+			CHECK_TRUE(scheduledPasses.size() == 4 && scheduledPasses.back() == reader,
+				"Only the selected writers and reader must be scheduled, with the reader after its writers!");
+			const std::vector<uint32_t> expectedDependency{reader};
+			for (const auto writer : {firstMipWriter, lastMipWriter, secondLayerWriter})
 			{
-				if (!writerScheduled || !hasMip1Transition)
-					std::cout << "[RenderGraph baseline] VK_REMAINING_MIP_LEVELS at mip 1 (writer scheduled "
-						<< writerScheduled << ", sampled transition planned " << hasMip1Transition << ").\n";
+				CHECK_TRUE(plan.GetPass(writer).adjacency == expectedDependency &&
+					std::count(scheduledPasses.begin(), scheduledPasses.end(), writer) == 1,
+					"Each writer of selected mip/layer cells must run once before the sampled reader!");
 			}
-			else
+			for (const auto& cell : cells)
 			{
-				CHECK_TRUE(writerScheduled && hasMip1Transition,
-					"Explicit and zero mip counts must retain the writer and transition mip 1!");
+				CHECK_TRUE(cell.hasInitialBarrier && cell.hasReadBarrier,
+					"Every selected mip/layer cell must have both writer and reader barriers!");
 			}
 		}
+	}
+
+	void TestRenderGraphImageSubresourceIntervals()
+	{
+		constexpr uint32_t max = std::numeric_limits<uint32_t>::max();
+		RenderGraph::ImageSubresourceRange range(max - 2, max - 2);
+		range.levelCount = 3;
+		range.layerCount = 3;
+		const RenderGraph::ImageSubresourceRange lastCell(max, max);
+		CHECK_TRUE(range.Overlap(lastCell) && lastCell.Overlap(range) && range.Intersect(lastCell) == lastCell,
+			"Concrete interval endpoints must support the highest mip and layer without wrapping!");
+		CHECK_TRUE(!range.Overlap({max - 3, max - 2}) && !range.Overlap({max - 2, max - 3}),
+			"Intervals that only touch in either axis must be disjoint!");
+
+		RenderGraph::ImageSubresourceRange emptyMip(max - 1, max - 1);
+		emptyMip.levelCount = 0;
+		RenderGraph::ImageSubresourceRange emptyLayer(max - 1, max - 1);
+		emptyLayer.layerCount = 0;
+		CHECK_TRUE(!range.Overlap(emptyMip) && !range.Overlap(emptyLayer),
+			"An empty interval in either axis must be disjoint even when its base is inside another range!");
+		ExpectThrows([&] { range.Intersect(emptyMip); }, "Cannot intersect non-overlapping image subresource ranges");
+	}
+
+	void TestRenderGraphInvalidImageSubresources()
+	{
+		constexpr uint32_t dimension = 4;
+		constexpr uint32_t max = std::numeric_limits<uint32_t>::max();
+		const std::array<std::pair<uint32_t, uint32_t>, 7> invalidIntervals{{
+			{dimension, 1},
+			{dimension, 0},
+			{dimension, VK_REMAINING_MIP_LEVELS},
+			{max, 0},
+			{max, VK_REMAINING_ARRAY_LAYERS},
+			{dimension - 1, 2},
+			{2, max - 1},
+		}};
+
+		auto expectInvalidRange = [&](const RenderGraph::ImageSubresourceRange& range, const char* message)
+		{
+			RenderGraph graph;
+			RenderGraph::ImageInfo image;
+			image.CustomizeMipLevels(dimension);
+			image.CustomizeArrayLayers(dimension);
+			graph.AddImage("color", image);
+
+			RenderGraph::GraphicsPassInfo writer;
+			writer.SetNeverCull();
+			writer.AddStorageImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, range);
+			graph.AddPass("write", writer);
+
+			ExpectThrows([&] { graph.Build(); }, message);
+		};
+		for (const auto& [base, count] : invalidIntervals)
+		{
+			RenderGraph::ImageSubresourceRange mipRange(base, 0);
+			mipRange.levelCount = count;
+			expectInvalidRange(mipRange, "subresource mip range is out of bounds");
+
+			RenderGraph::ImageSubresourceRange layerRange(0, base);
+			layerRange.layerCount = count;
+			expectInvalidRange(layerRange, "subresource array layer range is out of bounds");
+		}
+
+		RenderGraph graph;
+		RenderGraph::ImageInfo image;
+		image.CustomizeMipLevels(65536);
+		image.CustomizeArrayLayers(65536);
+		graph.AddImage("too_many_subresources", image);
+		ExpectThrows([&] { graph.Build(); }, "image subresource count is too large");
 	}
 
 	void TestRenderGraphExternalImageLayouts()
@@ -2185,7 +2327,9 @@ auto main(int argc, char** argv) -> int
 		TestRenderGraphBarrierMasks();
 		TestRenderGraphImageBarrierMasks();
 		TestRenderGraphMultiReaderLayoutBaseline();
-		TestRenderGraphRemainingMipBaseline();
+		TestRenderGraphRemainingImageSubresources();
+		TestRenderGraphImageSubresourceIntervals();
+		TestRenderGraphInvalidImageSubresources();
 		TestRenderGraphExternalImageLayouts();
 		TestRenderGraphWriteAfterRead();
 #if defined(VK_EXT_mesh_shader)

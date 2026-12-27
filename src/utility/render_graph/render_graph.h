@@ -36,6 +36,7 @@ public:
 		ImageSubresourceRange(uint32_t inMipLevel, uint32_t inArrayLayer);
 
 		auto operator==(const ImageSubresourceRange& inOther) const->bool;
+		// Interval operations use concrete counts. Resolve zero and VK_REMAINING counts against the image first.
 		auto Overlap(const ImageSubresourceRange& inOther) const->bool;
 		auto Intersect(const ImageSubresourceRange& inOther) const->ImageSubresourceRange;
 
@@ -464,6 +465,7 @@ public:
 	{
 		friend class RenderGraph;
 		friend class RenderGraphInstance;
+		friend class BuildResult;
 		friend struct RenderGraphTestProbe;
 
 	private:

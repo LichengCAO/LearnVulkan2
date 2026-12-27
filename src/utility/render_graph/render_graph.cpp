@@ -7,6 +7,18 @@
 #include <algorithm>
 #include <unordered_set>
 
+namespace
+{
+	auto _GetOverlapCount(uint32_t inBase, uint32_t inCount, uint32_t inOtherBase, uint32_t inOtherCount) -> uint32_t
+	{
+		const uint32_t begin = std::max(inBase, inOtherBase);
+		const uint64_t end = std::min(
+			static_cast<uint64_t>(inBase) + inCount,
+			static_cast<uint64_t>(inOtherBase) + inOtherCount);
+		return begin < end ? static_cast<uint32_t>(end - begin) : 0;
+	}
+}
+
 RenderGraph::ImageSubresourceRange::ImageSubresourceRange(uint32_t inMipLevel, uint32_t inArrayLayer)
 {
 	baseMipLevel = inMipLevel;
@@ -25,31 +37,18 @@ auto RenderGraph::ImageSubresourceRange::operator==(const ImageSubresourceRange&
 
 auto RenderGraph::ImageSubresourceRange::Overlap(const ImageSubresourceRange& inOther) const -> bool
 {
-	const uint32_t mipEnd = baseMipLevel + levelCount;
-	const uint32_t otherMipEnd = inOther.baseMipLevel + inOther.levelCount;
-	const uint32_t layerEnd = baseArrayLayer + layerCount;
-	const uint32_t otherLayerEnd = inOther.baseArrayLayer + inOther.layerCount;
-	return baseMipLevel < otherMipEnd &&
-		inOther.baseMipLevel < mipEnd &&
-		baseArrayLayer < otherLayerEnd &&
-		inOther.baseArrayLayer < layerEnd;
+	return _GetOverlapCount(baseMipLevel, levelCount, inOther.baseMipLevel, inOther.levelCount) > 0 &&
+		_GetOverlapCount(baseArrayLayer, layerCount, inOther.baseArrayLayer, inOther.layerCount) > 0;
 }
 
 auto RenderGraph::ImageSubresourceRange::Intersect(const ImageSubresourceRange& inOther) const -> ImageSubresourceRange
 {
-	CHECK_TRUE(Overlap(inOther), "Cannot intersect non-overlapping image subresource ranges!");
-
 	ImageSubresourceRange result;
 	result.baseMipLevel = std::max(baseMipLevel, inOther.baseMipLevel);
-	const uint32_t mipEnd = std::min(
-		baseMipLevel + levelCount,
-		inOther.baseMipLevel + inOther.levelCount);
-	result.levelCount = mipEnd - result.baseMipLevel;
+	result.levelCount = _GetOverlapCount(baseMipLevel, levelCount, inOther.baseMipLevel, inOther.levelCount);
 	result.baseArrayLayer = std::max(baseArrayLayer, inOther.baseArrayLayer);
-	const uint32_t layerEnd = std::min(
-		baseArrayLayer + layerCount,
-		inOther.baseArrayLayer + inOther.layerCount);
-	result.layerCount = layerEnd - result.baseArrayLayer;
+	result.layerCount = _GetOverlapCount(baseArrayLayer, layerCount, inOther.baseArrayLayer, inOther.layerCount);
+	CHECK_TRUE(result.levelCount > 0 && result.layerCount > 0, "Cannot intersect non-overlapping image subresource ranges!");
 	return result;
 }
 
@@ -65,9 +64,11 @@ namespace
 		const RenderGraph::ImageSubresourceRange& inRange,
 		FunctionType inFunction)
 	{
-		for (uint32_t layer = inRange.baseArrayLayer; layer < inRange.baseArrayLayer + inRange.layerCount; ++layer)
+		const uint32_t layerEnd = inRange.baseArrayLayer + inRange.layerCount;
+		const uint32_t mipEnd = inRange.baseMipLevel + inRange.levelCount;
+		for (uint32_t layer = inRange.baseArrayLayer; layer < layerEnd; ++layer)
 		{
-			for (uint32_t mip = inRange.baseMipLevel; mip < inRange.baseMipLevel + inRange.levelCount; ++mip)
+			for (uint32_t mip = inRange.baseMipLevel; mip < mipEnd; ++mip)
 			{
 				inFunction(mip, layer);
 			}
@@ -109,28 +110,23 @@ auto RenderGraph::ImageInfo::GetWholeSubresourceRange() const -> ImageSubresourc
 
 auto RenderGraph::ImageInfo::NormalizeSubresourceRange(const ImageSubresourceRange& inRange) const -> ImageSubresourceRange
 {
-	const ImageSubresourceRange wholeRange = GetWholeSubresourceRange();
+	CHECK_TRUE(inRange.baseMipLevel < m_mipLevels, "Render graph image subresource mip range is out of bounds!");
+	CHECK_TRUE(inRange.baseArrayLayer < m_arrayLayers, "Render graph image subresource array layer range is out of bounds!");
 
+	const uint32_t remainingMipLevels = m_mipLevels - inRange.baseMipLevel;
+	const uint32_t remainingArrayLayers = m_arrayLayers - inRange.baseArrayLayer;
 	ImageSubresourceRange result = inRange;
-	if (result.levelCount == 0)
+	if (result.levelCount == 0 || result.levelCount == VK_REMAINING_MIP_LEVELS)
 	{
-		result.levelCount = wholeRange.levelCount - result.baseMipLevel;
+		result.levelCount = remainingMipLevels;
 	}
-	if (result.layerCount == 0)
+	if (result.layerCount == 0 || result.layerCount == VK_REMAINING_ARRAY_LAYERS)
 	{
-		result.layerCount = wholeRange.layerCount - result.baseArrayLayer;
+		result.layerCount = remainingArrayLayers;
 	}
 
-	CHECK_TRUE(result.levelCount > 0, "Render graph image subresource range mip count must be greater than 0!");
-	CHECK_TRUE(result.layerCount > 0, "Render graph image subresource range layer count must be greater than 0!");
-	CHECK_TRUE(
-		result.baseMipLevel < wholeRange.levelCount &&
-		result.baseMipLevel + result.levelCount <= wholeRange.levelCount,
-		"Render graph image subresource mip range is out of bounds!");
-	CHECK_TRUE(
-		result.baseArrayLayer < wholeRange.layerCount &&
-		result.baseArrayLayer + result.layerCount <= wholeRange.layerCount,
-		"Render graph image subresource array layer range is out of bounds!");
+	CHECK_TRUE(result.levelCount <= remainingMipLevels, "Render graph image subresource mip range is out of bounds!");
+	CHECK_TRUE(result.layerCount <= remainingArrayLayers, "Render graph image subresource array layer range is out of bounds!");
 	return result;
 }
 
@@ -222,6 +218,7 @@ auto RenderGraph::BuildResult::GetImageAccessState(
 	const ImageSubresourceRange& inSubresourceRange) const -> AccessState
 {
 	CHECK_TRUE(inPassIndex < passes.size(), "Invalid render graph image usage pass index!");
+	const ImageSubresourceRange range = GetImageInfo(inImageIndex).NormalizeSubresourceRange(inSubresourceRange);
 
 	AccessState state;
 	bool found = false;
@@ -232,7 +229,7 @@ auto RenderGraph::BuildResult::GetImageAccessState(
 		{
 			continue;
 		}
-		if (!usage.subresourceRange.Overlap(inSubresourceRange))
+		if (!usage.subresourceRange.Overlap(range))
 		{
 			continue;
 		}
@@ -793,7 +790,7 @@ void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
 			CHECK_TRUE(
 				!imageInfo.m_external || imageInfo.m_externalAccessQueue == pass.queue,
 				"External render graph image can only be accessed from its declared queue!");
-			usage.subresourceRange = inoutContext.imageInfos[imageIndex].NormalizeSubresourceRange(usage.subresourceRange);
+			usage.subresourceRange = imageInfo.NormalizeSubresourceRange(usage.subresourceRange);
 		}
 		for (BufferUsage& usage : pass.bufferUsages)
 		{
@@ -843,6 +840,10 @@ void RenderGraph::_LinkPasses(BuildContext& inoutContext) const
 		const auto& refs = inoutContext.images[imageIndex].usages;
 
 		const ImageSubresourceRange imageRange = inoutContext.imageInfos[imageIndex].GetWholeSubresourceRange();
+		CHECK_TRUE(imageRange.levelCount > 0 && imageRange.layerCount > 0,
+			"Render graph image must have mip levels and array layers!");
+		CHECK_TRUE(imageRange.layerCount <= UINT32_MAX / imageRange.levelCount,
+			"Render graph image subresource count is too large!");
 		_ForEachImageSubresource(imageRange, [&](uint32_t inMipLevel, uint32_t inArrayLayer)
 		{
 			const ImageSubresourceRange subresourceRange(inMipLevel, inArrayLayer);
