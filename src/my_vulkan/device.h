@@ -414,17 +414,24 @@ public:
 		VkPipelineCache inCache = VK_NULL_HANDLE,
 		const VkAllocationCallbacks* pAllocator = nullptr);
 
+	// Callers serialize access to the supplied VkPipelineCache and, with null
+	// callbacks, the Device compute pipeline cache. That cache owns the result.
 	VkPipeline CreateComputePipeline(
 		const VkComputePipelineCreateInfo& inCreateInfo,
 		VkPipelineCache inCache = VK_NULL_HANDLE,
 		const VkAllocationCallbacks* pAllocator = nullptr);
 
+	// Callers serialize access to the supplied VkPipelineCache and, with null
+	// callbacks, the Device ray tracing pipeline cache. That cache owns the result.
+	// Use a null deferred operation for synchronous creation.
 	VkPipeline CreateRayTracingPipeline(
 		const VkRayTracingPipelineCreateInfoKHR& inCreateInfo,
 		VkPipelineCache inCache = VK_NULL_HANDLE,
 		VkDeferredOperationKHR inDeferredOperation = VK_NULL_HANDLE,
 		const VkAllocationCallbacks* pAllocator = nullptr);
 
+	// With null callbacks, synchronize probes of the graphics, compute and ray
+	// tracing caches (in order until a match) with other accesses and teardown.
 	void DestroyPipeline(
 		VkPipeline inPipeline,
 		const VkAllocationCallbacks* pAllocator = nullptr);

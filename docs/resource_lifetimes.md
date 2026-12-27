@@ -850,7 +850,7 @@ device push-constant limits before native calls. Work completes synchronously in
 a temporary Program; only a fully created result is transferred to the output
 using nonthrowing member transfers. Failure releases temporary owned resources,
 leaves the output unchanged and permits retry. Module and layout entries already
-published remain cached. This migration preserves the existing compute allocator algorithm.
+published remain cached.
 
 Callers coordinate creation with all other accesses to the shader-module cache,
 both layout caches, the compute pipeline cache and the supplied VkPipelineCache,
@@ -898,6 +898,41 @@ other accesses to that cache, including release probes and teardown. They also
 synchronize all accesses to any supplied `VkPipelineCache`. It assists native
 creation on a miss and is independent of pipeline identity. The allocator
 provides no locking, submission or GPU wait. Complete GPU uses before teardown.
+
+## Compute and ray tracing pipeline caches
+
+With null allocation callbacks, `MyDevice::CreateComputePipeline` and
+`MyDevice::CreateRayTracingPipeline` return handles borrowed from separate
+Device caches. Custom allocation callbacks bypass these caches. Each cache
+uses a 64-bit hash to select candidates and compares the entire owned key
+before reusing a handle. A failed native call publishes nothing. If publication
+throws, the allocator destroys the new pipeline immediately.
+
+Both keys include flags, layout, base pipeline handle and index, and each
+shader stage's flags, stage, module, entry name, specialization map and data.
+Ray tracing also includes ordered stages and shader groups, recursion depth,
+library handles, interface payload and hit attribute limits, and dynamic state.
+Array order and optional structure presence matter. Native handles identify
+objects by value. Callers must prevent handle reuse for different objects
+while those values identify cached inputs, including pipeline libraries.
+
+The only supported `pNext` is a single top-level ray tracing
+`VkRayTracingPipelineClusterAccelerationStructureCreateInfoNV`. Its absence,
+explicit `VK_FALSE` and `VK_TRUE` are distinct. The allocators reject other
+chains, including nested ones, and shader group capture/replay handles before
+lookup.
+
+Programs use synchronous creation with a null deferred operation. Keep input
+structures and their backing storage stable through the call. The caches copy
+key data on the CPU and retain no caller pointers. The supplied `VkPipelineCache`
+and ray tracing deferred operation are forwarded on a miss and do not affect
+identity. Only `VK_SUCCESS` publishes a pipeline.
+
+Callers serialize creation, lookup, release probes and teardown for each cache
+they access, and synchronize the supplied `VkPipelineCache` separately.
+`DestroyPipeline` with null callbacks searches graphics, compute and ray tracing
+in order until a match. Cached pipelines remain alive until teardown. Complete
+GPU uses before teardown. Neither allocator locks, submits work or waits.
 
 ## Graphics and RayTracing programs
 

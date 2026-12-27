@@ -91,6 +91,7 @@ if(LVK2_BUILD_TESTS)
         src/test/clas_resource_tests.cpp
         src/test/command_buffer_tests.cpp
         src/test/command_pool_tests.cpp
+        src/test/compute_ray_tracing_pipeline_allocator_tests.cpp
         src/test/create_info_finalize_tests.cpp
         src/test/descriptor_pool_tests.cpp
         src/test/graphics_pipeline_allocator_tests.cpp

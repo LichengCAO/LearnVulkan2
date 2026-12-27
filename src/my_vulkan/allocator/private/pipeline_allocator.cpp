@@ -1,5 +1,4 @@
 #include "pipeline_allocator.h"
-#include "utility/hash_util.h"
 
 #include <algorithm>
 #include <cstring>
@@ -8,69 +7,11 @@
 
 namespace
 {
-	template <class Enum>
-	void HashEnum(size_t& seed, Enum value)
-	{
-		hash_combine(seed, static_cast<std::underlying_type_t<Enum>>(value));
-	}
-
-	void HashBool(size_t& seed, VkBool32 value)
-	{
-		hash_combine(seed, value == VK_TRUE);
-	}
-
-	void HashPNext(size_t& seed, const void* pNext, const char* ownerName)
-	{
-		const auto* current = static_cast<const VkBaseInStructure*>(pNext);
-		while (current != nullptr)
-		{
-			HashEnum(seed, current->sType);
-			CHECK_TRUE(false, std::string("Unsupported ") + ownerName + " pNext!");
-			current = current->pNext;
-		}
-	}
-
-	void HashSpecializationInfo(size_t& seed, const VkSpecializationInfo* info)
-	{
-		hash_combine(seed, info != nullptr);
-		if (info == nullptr)
-		{
-			return;
-		}
-
-		hash_combine(seed, info->mapEntryCount);
-		for (uint32_t i = 0; i < info->mapEntryCount; i++)
-		{
-			const VkSpecializationMapEntry& entry = info->pMapEntries[i];
-			hash_combine(seed, entry.constantID);
-			hash_combine(seed, entry.offset);
-			hash_combine(seed, entry.size);
-		}
-
-		hash_combine(seed, info->dataSize);
-		const auto* data = static_cast<const uint8_t*>(info->pData);
-		for (size_t i = 0; i < info->dataSize; i++)
-		{
-			hash_combine(seed, data[i]);
-		}
-	}
-
-	void HashShaderStageCreateInfo(size_t& seed, const VkPipelineShaderStageCreateInfo& stage)
-	{
-		HashEnum(seed, stage.sType);
-		HashPNext(seed, stage.pNext, "shader stage create info");
-		hash_combine(seed, stage.flags);
-		HashEnum(seed, stage.stage);
-		hash_combine(seed, stage.module);
-		hash_combine(seed, std::string(stage.pName != nullptr ? stage.pName : ""));
-		HashSpecializationInfo(seed, stage.pSpecializationInfo);
-	}
-
 	// This binary key is local to the Device. Encode individual scalar values, never
 	// a struct's padding or its temporary pointers. Prefix each variable-length part
 	// with its count, and mark optional values so distinct inputs cannot concatenate
-	// to the same key. Native handle values belong to the Device's caches.
-	struct GraphicsKey
+	// to the same key. Native handles identify their objects by value.
+	struct PipelineKey
 	{
 		std::string bytes;
 
@@ -86,7 +27,7 @@ namespace
 		template<class T>
 		void Header(const T& info)
 		{
-			CHECK_TRUE(info.pNext == nullptr, "Unsupported graphics pipeline pNext!");
+			CHECK_TRUE(info.pNext == nullptr, "Unsupported pipeline pNext!");
 			Add(info.sType, info.flags);
 		}
 
@@ -102,14 +43,14 @@ namespace
 		template<class T>
 		auto Array(uint32_t count, const T* data) -> std::span<const T>
 		{
-			CHECK_TRUE(!count || data, "Missing graphics pipeline array!");
+			CHECK_TRUE(!count || data, "Missing pipeline array!");
 			Add(count);
 			return {data, count};
 		}
 
 		void Blob(const void* data, size_t size)
 		{
-			CHECK_TRUE(!size || data, "Missing graphics pipeline data!");
+			CHECK_TRUE(!size || data, "Missing pipeline data!");
 			Add(size);
 			if (size) bytes.append(static_cast<const char*>(data), size);
 		}
@@ -118,7 +59,7 @@ namespace
 		{
 			Header(stage);
 			Add(stage.stage, stage.module);
-			CHECK_TRUE(stage.pName != nullptr, "Missing graphics shader entry point!");
+			CHECK_TRUE(stage.pName != nullptr, "Missing shader entry point!");
 			Blob(stage.pName, std::strlen(stage.pName));
 
 			const auto* spec = stage.pSpecializationInfo;
@@ -131,6 +72,15 @@ namespace
 			}
 		}
 
+		auto DynamicStates(const VkPipelineDynamicStateCreateInfo* state) -> std::span<const VkDynamicState>
+		{
+			if (!State(state)) return {};
+			const auto states = Array(state->dynamicStateCount, state->pDynamicStates);
+			for (auto value : states)
+				Add(value);
+			return states;
+		}
+
 		void Stencil(const VkStencilOpState& stencil)
 		{
 			Add(stencil.failOp, stencil.passOp, stencil.depthFailOp, stencil.compareOp,
@@ -140,19 +90,13 @@ namespace
 
 	auto MakeGraphicsKey(const VkGraphicsPipelineCreateInfo& info) -> std::string
 	{
-		GraphicsKey key;
+		PipelineKey key;
 		key.bytes.reserve(512);
 		key.Header(info);
 		for (const auto& stage : key.Array(info.stageCount, info.pStages))
 			key.Stage(stage);
 
-		std::span<const VkDynamicState> dynamicStates;
-		if (const auto* state = info.pDynamicState; key.State(state))
-		{
-			dynamicStates = key.Array(state->dynamicStateCount, state->pDynamicStates);
-			for (auto dynamicState : dynamicStates)
-				key.Add(dynamicState);
-		}
+		const auto dynamicStates = key.DynamicStates(info.pDynamicState);
 		const auto dynamic = [dynamicStates](VkDynamicState value) -> bool
 		{
 			return std::find(dynamicStates.begin(), dynamicStates.end(), value) != dynamicStates.end();
@@ -238,80 +182,14 @@ namespace
 		return std::move(key.bytes);
 	}
 
-	void HashDynamicStateCreateInfo(size_t& seed, const VkPipelineDynamicStateCreateInfo* state)
+	auto MakeComputeKey(const VkComputePipelineCreateInfo& info) -> std::string
 	{
-		hash_combine(seed, state != nullptr);
-		if (state == nullptr)
-		{
-			return;
-		}
-
-		HashEnum(seed, state->sType);
-		HashPNext(seed, state->pNext, "dynamic state create info");
-		hash_combine(seed, state->flags);
-		hash_combine(seed, state->dynamicStateCount);
-		for (uint32_t i = 0; i < state->dynamicStateCount; i++)
-		{
-			HashEnum(seed, state->pDynamicStates[i]);
-		}
-	}
-
-	uint64_t HashComputePipelineCreateInfo(const VkComputePipelineCreateInfo& createInfo)
-	{
-		size_t result = 0;
-
-		HashEnum(result, createInfo.sType);
-		HashPNext(result, createInfo.pNext, "compute pipeline create info");
-		hash_combine(result, createInfo.flags);
-		HashShaderStageCreateInfo(result, createInfo.stage);
-		hash_combine(result, createInfo.layout);
-		hash_combine(result, createInfo.basePipelineHandle);
-		hash_combine(result, createInfo.basePipelineIndex);
-
-		return static_cast<uint64_t>(result);
-	}
-
-	void HashRayTracingShaderGroupCreateInfo(size_t& seed, const VkRayTracingShaderGroupCreateInfoKHR& group)
-	{
-		HashEnum(seed, group.sType);
-		HashPNext(seed, group.pNext, "ray tracing shader group create info");
-		HashEnum(seed, group.type);
-		hash_combine(seed, group.generalShader);
-		hash_combine(seed, group.closestHitShader);
-		hash_combine(seed, group.anyHitShader);
-		hash_combine(seed, group.intersectionShader);
-		CHECK_TRUE(group.pShaderGroupCaptureReplayHandle == nullptr, "Unsupported ray tracing shader group capture replay handle!");
-	}
-
-	void HashPipelineLibraryCreateInfo(size_t& seed, const VkPipelineLibraryCreateInfoKHR* libraryInfo)
-	{
-		hash_combine(seed, libraryInfo != nullptr);
-		if (libraryInfo == nullptr)
-		{
-			return;
-		}
-
-		HashEnum(seed, libraryInfo->sType);
-		HashPNext(seed, libraryInfo->pNext, "pipeline library create info");
-		hash_combine(seed, libraryInfo->libraryCount);
-		for (uint32_t i = 0; i < libraryInfo->libraryCount; i++)
-		{
-			hash_combine(seed, libraryInfo->pLibraries[i]);
-		}
-	}
-
-	void HashRayTracingPipelineInterfaceCreateInfo(size_t& seed, const VkRayTracingPipelineInterfaceCreateInfoKHR* interfaceInfo)
-	{
-		hash_combine(seed, interfaceInfo != nullptr);
-		if (interfaceInfo == nullptr)
-		{
-			return;
-		}
-
-		HashEnum(seed, interfaceInfo->sType);
-		HashPNext(seed, interfaceInfo->pNext, "ray tracing pipeline interface create info");
-		hash_combine(seed, interfaceInfo->maxPipelineRayPayloadSize);
-		hash_combine(seed, interfaceInfo->maxPipelineRayHitAttributeSize);
+		PipelineKey key;
+		key.bytes.reserve(128);
+		key.Header(info);
+		key.Stage(info.stage);
+		key.Add(info.layout, info.basePipelineHandle, info.basePipelineIndex);
+		return std::move(key.bytes);
 	}
 
 	auto GetRayTracingClusterPermission(const void* pNext) -> std::optional<VkBool32>
@@ -327,38 +205,99 @@ namespace
 			->allowClusterAccelerationStructure;
 	}
 
-	auto HashRayTracingPipelineCreateInfo(const VkRayTracingPipelineCreateInfoKHR& createInfo) -> uint64_t
+	auto MakeRayTracingKey(const VkRayTracingPipelineCreateInfoKHR& info) -> std::string
 	{
-		const auto allowClusterAccelerationStructure = GetRayTracingClusterPermission(createInfo.pNext);
-		size_t result = 0;
+		PipelineKey key;
+		key.bytes.reserve(256);
+		key.Add(info.sType, info.flags);
+		// An explicit VK_FALSE node and an absent node have different CLAS validation semantics.
+		const auto cluster = GetRayTracingClusterPermission(info.pNext);
+		key.Add(cluster.has_value(), cluster.value_or(VK_FALSE));
 
-		HashEnum(result, createInfo.sType);
-		hash_combine(result, createInfo.flags);
-
-		hash_combine(result, createInfo.stageCount);
-		for (uint32_t i = 0; i < createInfo.stageCount; i++)
+		for (const auto& stage : key.Array(info.stageCount, info.pStages))
+			key.Stage(stage);
+		for (const auto& group : key.Array(info.groupCount, info.pGroups))
 		{
-			HashShaderStageCreateInfo(result, createInfo.pStages[i]);
+			CHECK_TRUE(group.pNext == nullptr, "Unsupported ray tracing shader group pNext!");
+			CHECK_TRUE(group.pShaderGroupCaptureReplayHandle == nullptr,
+				"Unsupported ray tracing shader group capture replay handle!");
+			key.Add(group.sType, group.type, group.generalShader, group.closestHitShader,
+				group.anyHitShader, group.intersectionShader);
 		}
 
-		hash_combine(result, createInfo.groupCount);
-		for (uint32_t i = 0; i < createInfo.groupCount; i++)
+		key.Add(info.maxPipelineRayRecursionDepth);
+		key.Add(info.pLibraryInfo != nullptr);
+		if (const auto* libraries = info.pLibraryInfo)
 		{
-			HashRayTracingShaderGroupCreateInfo(result, createInfo.pGroups[i]);
+			CHECK_TRUE(libraries->pNext == nullptr, "Unsupported pipeline library pNext!");
+			key.Add(libraries->sType);
+			for (auto library : key.Array(libraries->libraryCount, libraries->pLibraries))
+				key.Add(library);
+		}
+		key.Add(info.pLibraryInterface != nullptr);
+		if (const auto* limits = info.pLibraryInterface)
+		{
+			CHECK_TRUE(limits->pNext == nullptr, "Unsupported ray tracing pipeline interface pNext!");
+			key.Add(limits->sType, limits->maxPipelineRayPayloadSize, limits->maxPipelineRayHitAttributeSize);
+		}
+		key.DynamicStates(info.pDynamicState);
+		key.Add(info.layout, info.basePipelineHandle, info.basePipelineIndex);
+		return std::move(key.bytes);
+	}
+
+	template<class CreatePipeline>
+	auto GetOrCreatePipeline(VkDevice device, VulkanDetail::PipelineEntries& entries,
+		uint64_t hashMask, std::string key, CreatePipeline create) -> std::pair<VkPipeline, VkResult>
+	{
+		const uint64_t hash = std::hash<std::string>{}(key) & hashMask;
+		const auto [first, last] = entries.equal_range(hash);
+		for (auto it = first; it != last; ++it)
+		{
+			if (it->second.key == key)
+				return { it->second.pipeline, VK_SUCCESS };
 		}
 
-		hash_combine(result, createInfo.maxPipelineRayRecursionDepth);
-		HashPipelineLibraryCreateInfo(result, createInfo.pLibraryInfo);
-		HashRayTracingPipelineInterfaceCreateInfo(result, createInfo.pLibraryInterface);
-		HashDynamicStateCreateInfo(result, createInfo.pDynamicState);
-		hash_combine(result, createInfo.layout);
-		hash_combine(result, createInfo.basePipelineHandle);
-		hash_combine(result, createInfo.basePipelineIndex);
-		// The node's presence affects CLAS build validation for a bound ray tracing pipeline.
-		hash_combine(result, allowClusterAccelerationStructure.has_value());
-		HashBool(result, allowClusterAccelerationStructure.value_or(VK_FALSE));
+		VkPipeline pipeline = VK_NULL_HANDLE;
+		const VkResult result = create(&pipeline);
+		if (result != VK_SUCCESS)
+			return { VK_NULL_HANDLE, result };
 
-		return static_cast<uint64_t>(result);
+		try
+		{
+			entries.emplace(hash, VulkanDetail::PipelineCacheEntry{ std::move(key), pipeline });
+		}
+		catch (...)
+		{
+			vkDestroyPipeline(device, pipeline, nullptr);
+			throw;
+		}
+		return { pipeline, VK_SUCCESS };
+	}
+
+	auto HasPipeline(const VulkanDetail::PipelineEntries& entries, VkPipeline pipeline) -> bool
+	{
+		if (pipeline == VK_NULL_HANDLE)
+			return false;
+
+		for (const auto& [hash, entry] : entries)
+		{
+			if (entry.pipeline == pipeline)
+				return true;
+		}
+		return false;
+	}
+
+	void DestroyPipelines(VkDevice device, VulkanDetail::PipelineEntries& entries)
+	{
+		if (device != VK_NULL_HANDLE)
+		{
+			for (const auto& [hash, entry] : entries)
+			{
+				if (entry.pipeline != VK_NULL_HANDLE)
+					vkDestroyPipeline(device, entry.pipeline, nullptr);
+			}
+		}
+		entries.clear();
 	}
 }
 
@@ -380,32 +319,11 @@ auto GraphicsPipelineAllocator::AllocateGraphicsPipelineWithResult(
 	VkPipelineCache inCache) -> std::pair<VkPipeline, VkResult>
 {
 	CHECK_TRUE(m_vkDevice != VK_NULL_HANDLE, "Graphics pipeline allocator is not created!");
-	auto key = MakeGraphicsKey(inCreateInfo);
-	const uint64_t hash = std::hash<std::string>{}(key) & m_hashMask;
-	const auto [first, last] = m_entries.equal_range(hash);
-	for (auto it = first; it != last; ++it)
-	{
-		if (it->second.key == key)
-			return { it->second.pipeline, VK_SUCCESS };
-	}
-
-	VkPipeline pipeline = VK_NULL_HANDLE;
-	const VkResult result = vkCreateGraphicsPipelines(m_vkDevice, inCache, 1, &inCreateInfo, nullptr, &pipeline);
-	if (result != VK_SUCCESS)
-	{
-		return { VK_NULL_HANDLE, result };
-	}
-
-	try
-	{
-		m_entries.emplace(hash, CacheEntry{ std::move(key), pipeline });
-	}
-	catch (...)
-	{
-		vkDestroyPipeline(m_vkDevice, pipeline, nullptr);
-		throw;
-	}
-	return { pipeline, VK_SUCCESS };
+	return GetOrCreatePipeline(m_vkDevice, m_entries, m_hashMask, MakeGraphicsKey(inCreateInfo),
+		[&](VkPipeline* output) -> VkResult
+		{
+			return vkCreateGraphicsPipelines(m_vkDevice, inCache, 1, &inCreateInfo, nullptr, output);
+		});
 }
 
 auto GraphicsPipelineAllocator::AllocateGraphicsPipeline(
@@ -431,36 +349,12 @@ auto GraphicsPipelineAllocator::FreeGraphicsPipeline(VkPipeline& inoutPipeline) 
 
 auto GraphicsPipelineAllocator::HasGraphicsPipeline(VkPipeline inPipeline) const -> bool
 {
-	if (inPipeline == VK_NULL_HANDLE)
-	{
-		return false;
-	}
-
-	for (const auto& [hash, entry] : m_entries)
-	{
-		if (entry.pipeline == inPipeline)
-		{
-			return true;
-		}
-	}
-
-	return false;
+	return HasPipeline(m_entries, inPipeline);
 }
 
 void GraphicsPipelineAllocator::Destroy()
 {
-	if (m_vkDevice != VK_NULL_HANDLE)
-	{
-		for (const auto& [hash, entry] : m_entries)
-		{
-			if (entry.pipeline != VK_NULL_HANDLE)
-			{
-				vkDestroyPipeline(m_vkDevice, entry.pipeline, nullptr);
-			}
-		}
-	}
-
-	m_entries.clear();
+	DestroyPipelines(m_vkDevice, m_entries);
 	m_vkDevice = VK_NULL_HANDLE;
 }
 
@@ -482,22 +376,11 @@ auto ComputePipelineAllocator::AllocateComputePipelineWithResult(
 	VkPipelineCache inCache) -> std::pair<VkPipeline, VkResult>
 {
 	CHECK_TRUE(m_vkDevice != VK_NULL_HANDLE, "Compute pipeline allocator is not created!");
-	const uint64_t hash = HashComputePipelineCreateInfo(inCreateInfo);
-	const auto iter = m_mapHashToVkPipeline.find(hash);
-	if (iter != m_mapHashToVkPipeline.end())
-	{
-		return { iter->second, VK_SUCCESS };
-	}
-
-	VkPipeline pipeline = VK_NULL_HANDLE;
-	const VkResult result = vkCreateComputePipelines(m_vkDevice, inCache, 1, &inCreateInfo, nullptr, &pipeline);
-	if (result != VK_SUCCESS)
-	{
-		return { VK_NULL_HANDLE, result };
-	}
-
-	m_mapHashToVkPipeline.emplace(hash, pipeline);
-	return { pipeline, VK_SUCCESS };
+	return GetOrCreatePipeline(m_vkDevice, m_entries, m_hashMask, MakeComputeKey(inCreateInfo),
+		[&](VkPipeline* output) -> VkResult
+		{
+			return vkCreateComputePipelines(m_vkDevice, inCache, 1, &inCreateInfo, nullptr, output);
+		});
 }
 
 auto ComputePipelineAllocator::AllocateComputePipeline(
@@ -510,7 +393,7 @@ auto ComputePipelineAllocator::AllocateComputePipeline(
 	return pipeline;
 }
 
-bool ComputePipelineAllocator::FreeComputePipeline(VkPipeline& inoutPipeline)
+auto ComputePipelineAllocator::FreeComputePipeline(VkPipeline& inoutPipeline) -> bool
 {
 	if (!HasComputePipeline(inoutPipeline))
 	{
@@ -521,38 +404,14 @@ bool ComputePipelineAllocator::FreeComputePipeline(VkPipeline& inoutPipeline)
 	return true;
 }
 
-bool ComputePipelineAllocator::HasComputePipeline(VkPipeline inPipeline) const
+auto ComputePipelineAllocator::HasComputePipeline(VkPipeline inPipeline) const -> bool
 {
-	if (inPipeline == VK_NULL_HANDLE)
-	{
-		return false;
-	}
-
-	for (const auto& [hash, pipeline] : m_mapHashToVkPipeline)
-	{
-		if (pipeline == inPipeline)
-		{
-			return true;
-		}
-	}
-
-	return false;
+	return HasPipeline(m_entries, inPipeline);
 }
 
 void ComputePipelineAllocator::Destroy()
 {
-	if (m_vkDevice != VK_NULL_HANDLE)
-	{
-		for (auto& [hash, pipeline] : m_mapHashToVkPipeline)
-		{
-			if (pipeline != VK_NULL_HANDLE)
-			{
-				vkDestroyPipeline(m_vkDevice, pipeline, nullptr);
-			}
-		}
-	}
-
-	m_mapHashToVkPipeline.clear();
+	DestroyPipelines(m_vkDevice, m_entries);
 	m_vkDevice = VK_NULL_HANDLE;
 }
 
@@ -575,22 +434,12 @@ auto RayTracingPipelineAllocator::AllocateRayTracingPipelineWithResult(
 	VkDeferredOperationKHR inDeferredOperation) -> std::pair<VkPipeline, VkResult>
 {
 	CHECK_TRUE(m_vkDevice != VK_NULL_HANDLE, "Ray tracing pipeline allocator is not created!");
-	const uint64_t hash = HashRayTracingPipelineCreateInfo(inCreateInfo);
-	const auto iter = m_mapHashToVkPipeline.find(hash);
-	if (iter != m_mapHashToVkPipeline.end())
-	{
-		return { iter->second, VK_SUCCESS };
-	}
-
-	VkPipeline pipeline = VK_NULL_HANDLE;
-	const VkResult result = vkCreateRayTracingPipelinesKHR(m_vkDevice, inDeferredOperation, inCache, 1, &inCreateInfo, nullptr, &pipeline);
-	if (result != VK_SUCCESS)
-	{
-		return { VK_NULL_HANDLE, result };
-	}
-
-	m_mapHashToVkPipeline.emplace(hash, pipeline);
-	return { pipeline, VK_SUCCESS };
+	return GetOrCreatePipeline(m_vkDevice, m_entries, m_hashMask, MakeRayTracingKey(inCreateInfo),
+		[&](VkPipeline* output) -> VkResult
+		{
+			return vkCreateRayTracingPipelinesKHR(m_vkDevice, inDeferredOperation, inCache,
+				1, &inCreateInfo, nullptr, output);
+		});
 }
 
 auto RayTracingPipelineAllocator::AllocateRayTracingPipeline(
@@ -604,7 +453,7 @@ auto RayTracingPipelineAllocator::AllocateRayTracingPipeline(
 	return pipeline;
 }
 
-bool RayTracingPipelineAllocator::FreeRayTracingPipeline(VkPipeline& inoutPipeline)
+auto RayTracingPipelineAllocator::FreeRayTracingPipeline(VkPipeline& inoutPipeline) -> bool
 {
 	if (!HasRayTracingPipeline(inoutPipeline))
 	{
@@ -615,37 +464,13 @@ bool RayTracingPipelineAllocator::FreeRayTracingPipeline(VkPipeline& inoutPipeli
 	return true;
 }
 
-bool RayTracingPipelineAllocator::HasRayTracingPipeline(VkPipeline inPipeline) const
+auto RayTracingPipelineAllocator::HasRayTracingPipeline(VkPipeline inPipeline) const -> bool
 {
-	if (inPipeline == VK_NULL_HANDLE)
-	{
-		return false;
-	}
-
-	for (const auto& [hash, pipeline] : m_mapHashToVkPipeline)
-	{
-		if (pipeline == inPipeline)
-		{
-			return true;
-		}
-	}
-
-	return false;
+	return HasPipeline(m_entries, inPipeline);
 }
 
 void RayTracingPipelineAllocator::Destroy()
 {
-	if (m_vkDevice != VK_NULL_HANDLE)
-	{
-		for (auto& [hash, pipeline] : m_mapHashToVkPipeline)
-		{
-			if (pipeline != VK_NULL_HANDLE)
-			{
-				vkDestroyPipeline(m_vkDevice, pipeline, nullptr);
-			}
-		}
-	}
-
-	m_mapHashToVkPipeline.clear();
+	DestroyPipelines(m_vkDevice, m_entries);
 	m_vkDevice = VK_NULL_HANDLE;
 }

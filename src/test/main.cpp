@@ -1853,6 +1853,7 @@ void RunShaderBindingTests();
 
 void RunCommandBufferTests();
 void RunGraphicsPipelineAllocatorTests();
+void RunComputeRayTracingPipelineAllocatorTests();
 void RunClasPipelineTests();
 void RunClasResourceTests();
 void RunClasGpuTests();
@@ -1884,6 +1885,12 @@ auto main(int argc, char** argv) -> int
 		if (argc == 2 && std::string_view(argv[1]) == "--graphics-pipeline-allocator")
 		{
 			std::cout << "Graphics pipeline allocator tests passed." << std::endl;
+			return EXIT_SUCCESS;
+		}
+		RunComputeRayTracingPipelineAllocatorTests();
+		if (argc == 2 && std::string_view(argv[1]) == "--pipeline-allocators")
+		{
+			std::cout << "Pipeline allocator tests passed." << std::endl;
 			return EXIT_SUCCESS;
 		}
 		RunCreateInfoFinalizeTests();
