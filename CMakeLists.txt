@@ -16,6 +16,7 @@ include(cmake/rhi_host.cmake)
 if(NOT LEARN_VULKAN_BUILD_DEVICE)
     return()
 endif()
+option(LVK2_ENABLE_RENDER_GRAPH "Build RenderGraph support in LVK2::lvk2" OFF)
 
 add_subdirectory(external EXCLUDE_FROM_ALL)
 configure_file(src/config.h.in generated/config.h)
@@ -60,15 +61,20 @@ set(RUNTIME_SOURCES
     src/my_vulkan/resource/sampler.cpp
     src/utility/hash_util.cpp
     src/utility/my_gui.cpp
-    src/utility/render_graph/render_graph.cpp
-    src/utility/render_graph/render_graph_instance.cpp
     src/utility/task_scheduler.cpp
     src/utility/utils.cpp)
+if(LVK2_ENABLE_RENDER_GRAPH)
+    list(APPEND RUNTIME_SOURCES
+        src/utility/render_graph/render_graph.cpp
+        src/utility/render_graph/render_graph_instance.cpp)
+endif()
 file(GLOB_RECURSE RUNTIME_HEADERS "src/my_vulkan/*.h" "src/utility/*.h")
 source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${RUNTIME_SOURCES} ${RUNTIME_HEADERS})
 add_library(learn_vulkan_runtime STATIC
     ${RUNTIME_SOURCES} ${RUNTIME_HEADERS} src/common.h)
 add_library(LVK2::lvk2 ALIAS learn_vulkan_runtime)
+target_compile_definitions(learn_vulkan_runtime PUBLIC
+    MY_VULKAN_ENABLE_RENDER_GRAPH=$<BOOL:${LVK2_ENABLE_RENDER_GRAPH}>)
 target_include_directories(learn_vulkan_runtime
     PUBLIC src/my_vulkan src/my_vulkan/command src/my_vulkan/resource
     PRIVATE src/my_vulkan/pipeline src/my_vulkan/render_context src/utility src/utility/render_graph
@@ -113,6 +119,19 @@ if(LVK2_BUILD_TESTS)
     endif()
     set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT learn_vulkan_tests)
     add_test(NAME learn_vulkan_tests COMMAND learn_vulkan_tests)
+    if(LVK2_ENABLE_RENDER_GRAPH)
+        # Recompile only the Host planner with the extension guards unavailable.
+        add_executable(render_graph_no_extensions
+            src/test/render_graph_no_extensions.cpp
+            src/utility/render_graph/render_graph.cpp)
+        target_link_libraries(render_graph_no_extensions PRIVATE LVK2::lvk2)
+        if(MSVC)
+            target_compile_options(render_graph_no_extensions PRIVATE /EHsc /FItest/render_graph_no_extensions.h)
+        else()
+            target_compile_options(render_graph_no_extensions PRIVATE -include test/render_graph_no_extensions.h)
+        endif()
+        add_test(NAME render_graph_no_extensions COMMAND render_graph_no_extensions)
+    endif()
     option(LEARN_VULKAN_GPU_TESTS "Enable headless Vulkan 1.3 shader binding smoke tests" OFF)
     if(LEARN_VULKAN_GPU_TESTS)
         add_test(NAME learn_vulkan_gpu_tests COMMAND learn_vulkan_tests)

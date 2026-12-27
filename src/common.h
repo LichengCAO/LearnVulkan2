@@ -12,8 +12,7 @@
 #define GLM_FORCE_RADIANS
 #define GLM_FORCE_DEPTH_ZERO_TO_ONE
 
-// Temporarily keep the render-graph implementation out of the build while
-// the command submission interfaces are being migrated.
+// LVK2::lvk2 exports the selected RenderGraph setting to its consumers.
 #ifndef MY_VULKAN_ENABLE_RENDER_GRAPH
 #   define MY_VULKAN_ENABLE_RENDER_GRAPH 0
 #endif

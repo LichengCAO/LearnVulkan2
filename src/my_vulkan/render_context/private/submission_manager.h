@@ -11,6 +11,7 @@ struct CommandQueueManagerTestProbe;
 // Not thread-safe. Its owner must serialize submission and completion calls.
 class SubmissionManager final
 {
+	friend class RenderGraphInstance;
 	friend struct CommandQueueManagerTestProbe;
 	friend struct ResourceSubmissionTestProbe;
 
@@ -115,6 +116,9 @@ private:
 	auto _GetQueueState(
 		QueueFamilyType inQueueFamilyType)->std::pair<size_t, QueueState&>;
 	auto _PeekDependencySignal(QueueDependency& inDependency)->DependencySignal;
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+	void _DiscardGraphSignal(QueueDependency& inDependency, bool inDeviceIdle);
+#endif
 	void _CommitPreparedSubmission(
 		size_t inQueueStateIndex,
 		QueueState& inoutState,

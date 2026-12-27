@@ -1,5 +1,23 @@
 # RenderGraph 外部资源 Queue 同步
 
+## 构建与同步范围
+
+RenderGraph 默认关闭。在 Device 构建中设置 `-DLVK2_ENABLE_RENDER_GRAPH=ON` 即可启用。
+链接 `LVK2::lvk2` 的目标会继承 `MY_VULKAN_ENABLE_RENDER_GRAPH` 的值。
+仅构建 `rhi_host` 时不包含 RenderGraph。
+
+`Build()` 在 Host 上生成计划。可以通过返回值的 `GetSubmitBatch()` 查看各组的
+barrier，再用 `GetBarrierMasks()` 查看队列所有权拆分前的阶段、访问掩码和布局。
+对于外部资源，传入相应边界的 stage、access 和 image layout。空的进入或离开范围
+分别使用 TOP_OF_PIPE 或 BOTTOM_OF_PIPE，且不得包含访问位。
+
+队列等待保留 64 位 synchronization2 阶段。传统 barrier 和 subpass 依赖保留 task、
+mesh、光线追踪和加速结构构建各自的阶段位，以及加速结构读写访问位。
+细分的 copy、resolve、blit、clear 阶段映射到 TRANSFER，采样和存储访问映射到
+对应的 SHADER_READ 或 SHADER_WRITE。无法转换的位会使转换失败，包括混合掩码
+中无法转换的位。头文件中的扩展宏只表示声明可用，调用者仍需确保设备已启用
+所需特性，且队列支持所声明的阶段。
+
 ## 目标
 
 RenderGraph 的跨 queue 同步分为两类：
@@ -7,7 +25,7 @@ RenderGraph 的跨 queue 同步分为两类：
 - Graph 内部的 graphics/compute 依赖由 Build 生成 `QueueSyncPlan`，Execute 使用临时 `QueueDependency` 连接对应 submit。
 - Graph 边界同步绑定到具体 external resource，不提供 graph 级 semaphore 组。
 
-同步使用 binary semaphore，不依赖 timeline semaphore。底层 semaphore 由 `CommandQueueManager` 分配，并根据 submission frontier 延迟回收。
+同步使用 binary semaphore，不依赖 timeline semaphore。底层 semaphore 由 `SubmissionManager` 分配，并根据 submission frontier 延迟回收。
 
 ## 外部资源声明
 
@@ -42,10 +60,12 @@ struct ExternalBufferInfo
 };
 ```
 
-Image 另外提供 entering/leaving layout。调用方式：
+Image 另外提供 entering/leaving layout。必须为图像指定有效的 `leavingLayout`，
+不能把 `UNDEFINED`、`PREINITIALIZED` 或 `ZERO_INITIALIZED_EXT` 作为转换目标。
 
 ```cpp
 ExecuteInfo executeInfo;
+executeInfo.SetDeviceContext(context);
 executeInfo.SetUpPass("draw", passInfo);
 executeInfo.SetUpExternalBuffer("output", bufferInfo);
 executeInfo.SetUpExternalImage("color", imageInfo);
@@ -53,6 +73,11 @@ executeInfo.SetGraphicsCompletionFence(graphicsFence);
 executeInfo.SetComputeCompletionFence(computeFence);
 instance.Execute(executeInfo);
 ```
+
+`context` 是调用者持有的 `DeviceContext`。在其所属线程的 `StartFrame()` 与
+`EndFrame()` 之间执行 Graph。应先提交相关队列上已有的录制请求，因为
+`SubmitQueue()` 会消费该队列的所有待提交请求。外部依赖的生产和消费、
+Graph 提交以及完成 fence 的等待都应使用同一个 context。
 
 `RenderGraphInstance` 构造时创建 internal resource。每次 `Execute()` 都必须通过 `ExecuteInfo::SetUpPass()` 提供所有 active pass 的 process；pass process 和 clear-value override 不会沿用上一次 Execute 的配置。包含 external Vulkan handle 的 barrier command、image view 和 framebuffer 在 `Execute()` 绑定外部资源后准备。Internal resource 会跨 Execute 保留；调用者必须在同一 Instance 再次 Execute 或销毁前完成上一次 Execute。Swapchain size 改变时，应在相关 GPU 工作完成后重建整个 Instance。
 
@@ -71,7 +96,7 @@ external producer signal S0
     -> external consumer waits S1
 ```
 
-如果 first 和 last 是同一个 submit，`CommandQueue::SubmitInfo` 会在同一次提交中 wait 旧 semaphore 并 signal 新 semaphore。
+如果 first 和 last 是同一个 submit，`SubmissionSyncInfo` 会在同一次提交中 wait 旧 semaphore 并 signal 新 semaphore。
 
 多个外部资源可以共享 dependency，但它们必须声明相同的逻辑 queue：
 
@@ -88,6 +113,12 @@ external producer signal S0
 consumer wait 成功提交后，旧 binary semaphore 以 consumer queue/version 进入 retired 队列。`DeviceContext::Poll()`、`Wait()`、后续 host fence 完成或 manager 销毁会推进 completed frontier，并回收已覆盖的 semaphore。
 
 外部资源、dependency 和 completion fence 必须存活到相关提交完成。`RenderGraphInstance` 不会等待或追踪 completion fence；调用者必须在再次 Execute 或销毁 instance 前等待相关 fence。Release dependency 在被后续 consumer wait 前不能销毁。
+
+正常执行和首次提交前的验证都不会等待 GPU。如果已有部分提交成功，后续失败
+可能使完成 fence 或依赖的消费端无法提交。此时 Execute 在异常路径上等待设备
+空闲，丢弃本次 Graph 关联的未消费信号，然后传播异常。不要等待未提交的
+fence，也不要继续使用这些信号。若设备等待本身失败，semaphore 由分配器保留
+到销毁时处理。
 
 ## 当前限制
 

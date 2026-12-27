@@ -6,7 +6,7 @@
 
 #include "buffer.h"
 #include "command_buffer.h"
-#include "render_context/private/submission_manager.h"
+#include "render_context/device_context.h"
 #include "device.h"
 #include "graphics_shader_program.h"
 #include "image.h"
@@ -32,88 +32,6 @@ namespace
     auto _MipExtent(uint32_t inExtent, uint32_t inMipLevel)->uint32_t
     {
         return std::max(1u, inExtent >> inMipLevel);
-    }
-
-    auto _ToStageFlags(VkPipelineStageFlags2 inStage)->VkPipelineStageFlags
-    {
-        VkPipelineStageFlags result = 0;
-        if (inStage & VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) result |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) result |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT) result |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) result |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT) result |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT) result |= VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT) result |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) result |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT) result |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT) result |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) result |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) result |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        if (inStage & (
-            VK_PIPELINE_STAGE_2_COPY_BIT |
-            VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-            VK_PIPELINE_STAGE_2_BLIT_BIT |
-            VK_PIPELINE_STAGE_2_CLEAR_BIT |
-            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT))
-        {
-            result |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-        }
-        if (inStage & VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) result |= VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_HOST_BIT) result |= VK_PIPELINE_STAGE_HOST_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) result |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
-        if (inStage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) result |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-#ifdef VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT
-        if (inStage & VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT) result |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
-#endif
-#ifdef VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT
-        if (inStage & VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT) result |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
-#endif
-#ifdef VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
-        if (inStage & VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR) result |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
-#endif
-#ifdef VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
-        if (inStage & VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR) result |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-#endif
-        return result;
-    }
-
-    auto _ToAccessFlags(VkAccessFlags2 inAccess)->VkAccessFlags
-    {
-        VkAccessFlags result = 0;
-        if (inAccess & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) result |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-        if (inAccess & VK_ACCESS_2_INDEX_READ_BIT) result |= VK_ACCESS_INDEX_READ_BIT;
-        if (inAccess & VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT) result |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-        if (inAccess & VK_ACCESS_2_UNIFORM_READ_BIT) result |= VK_ACCESS_UNIFORM_READ_BIT;
-        if (inAccess & (
-            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-            VK_ACCESS_2_SHADER_READ_BIT))
-        {
-            result |= VK_ACCESS_SHADER_READ_BIT;
-        }
-        if (inAccess & (
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-            VK_ACCESS_2_SHADER_WRITE_BIT))
-        {
-            result |= VK_ACCESS_SHADER_WRITE_BIT;
-        }
-        if (inAccess & VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT) result |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-        if (inAccess & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) result |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        if (inAccess & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT) result |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-        if (inAccess & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) result |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        if (inAccess & VK_ACCESS_2_TRANSFER_READ_BIT) result |= VK_ACCESS_TRANSFER_READ_BIT;
-        if (inAccess & VK_ACCESS_2_TRANSFER_WRITE_BIT) result |= VK_ACCESS_TRANSFER_WRITE_BIT;
-        if (inAccess & VK_ACCESS_2_HOST_READ_BIT) result |= VK_ACCESS_HOST_READ_BIT;
-        if (inAccess & VK_ACCESS_2_HOST_WRITE_BIT) result |= VK_ACCESS_HOST_WRITE_BIT;
-        if (inAccess & VK_ACCESS_2_MEMORY_READ_BIT) result |= VK_ACCESS_MEMORY_READ_BIT;
-        if (inAccess & VK_ACCESS_2_MEMORY_WRITE_BIT) result |= VK_ACCESS_MEMORY_WRITE_BIT;
-#ifdef VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
-        if (inAccess & VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR) result |= VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-#endif
-#ifdef VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
-        if (inAccess & VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR) result |= VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-#endif
-        return result;
     }
 
     auto _IsDepthStencilFormat(VkFormat inFormat)->bool
@@ -741,8 +659,8 @@ void RenderGraphInstance::_CreateManagedRenderPasses()
 					}
 					description.AddDependencyOnSubpass(
 						"subpass_" + std::to_string(passToSubpass.at(dependency.before)),
-						_ToStageFlags(dstStage),
-						_ToAccessFlags(dstAccess));
+						RenderGraph::_ToStageFlags(dstStage),
+						RenderGraph::_ToAccessFlags(dstAccess));
 				}
 
 				const VkPipelineStageFlags2 availableStage = subpassAvailableStages[subpassIndex] != 0
@@ -755,8 +673,8 @@ void RenderGraphInstance::_CreateManagedRenderPasses()
 					: VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
 						VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 				description.CustomizeAvailableState(
-					_ToStageFlags(availableStage),
-					_ToAccessFlags(availableAccess));
+					RenderGraph::_ToStageFlags(availableStage),
+					RenderGraph::_ToAccessFlags(availableAccess));
 				renderPassInfo.AddSubpass("subpass_" + std::to_string(subpassIndex), description);
 			}
 
@@ -856,28 +774,22 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 		return edgeIndex;
 	};
 
-	auto funcGetQueueWaitStage = [&](const RenderGraph::QueueSyncPlan& inPlan, const std::vector<RenderGraph::BarrierPlan>& inPrologueBarriers)->VkPipelineStageFlags
+	auto funcGetQueueWaitStage = [&](const RenderGraph::QueueSyncPlan& inPlan,
+		const std::vector<RenderGraph::BarrierPlan>& inPrologueBarriers) -> VkPipelineStageFlags2
 	{
-		VkPipelineStageFlags waitStage = 0;
+		VkPipelineStageFlags2 waitStage = 0;
 		for (const RenderGraph::BarrierPlan& barrier : inPrologueBarriers)
 		{
-			if (barrier.before != inPlan.before || barrier.after != inPlan.after)
+			if (barrier.before == inPlan.before && barrier.after == inPlan.after)
 			{
-				continue;
-			}
-
-			if (barrier.resourceType == RenderGraph::ResourceType::IMAGE)
-			{
-				waitStage |= _ToStageFlags(
-					m_buildResult.GetImageAccessState(barrier.after, barrier.image, barrier.subresourceRange).stage);
-			}
-			else
-			{
-				waitStage |= _ToStageFlags(m_buildResult.GetBufferAccessState(barrier.after, barrier.buffer).stage);
+				waitStage |= barrier.resourceType == RenderGraph::ResourceType::IMAGE
+					? m_buildResult.GetImageAccessState(barrier.after, barrier.image, barrier.subresourceRange).stage
+					: m_buildResult.GetBufferAccessState(barrier.after, barrier.buffer).stage;
 			}
 		}
 
-		return waitStage == 0 ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : waitStage;
+		// Explicit ordering edges without a resource barrier cover the entire submission.
+		return waitStage == 0 ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : waitStage;
 	};
 
 	auto funcAppendQueueSignals = [&](const RenderGraph::SubmitBatch::PassGroupPlan& inGroup, uint32_t inSubmitIndex, std::vector<uint32_t>& inoutSignals)
@@ -899,7 +811,7 @@ void RenderGraphInstance::_BuildCompiledGraphPlan()
 		for (const RenderGraph::QueueSyncPlan& plan : inGroup.queueWaitPlans)
 		{
 			const uint32_t edgeIndex = funcGetQueueSyncEdgeIndex(plan);
-			const VkPipelineStageFlags waitStage = funcGetQueueWaitStage(plan, inGroup.prologueBarriers);
+			const VkPipelineStageFlags2 waitStage = funcGetQueueWaitStage(plan, inGroup.prologueBarriers);
 			CompiledQueueSyncEdge& edge = m_compiledPlan.queueSyncEdges[edgeIndex];
 			CHECK_TRUE(edge.dstSubmit == INVALID_INDEX || edge.dstSubmit == inSubmitIndex, "Render graph queue sync destination submit is inconsistent!");
 			edge.dstSubmit = inSubmitIndex;
@@ -1095,22 +1007,10 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 		return nullptr;
 	}
 
-	auto& device = MyDevice::GetInstance();
-	SubmissionManager* commandQueueManager = device.GetCommandQueueManager();
-	CHECK_TRUE(commandQueueManager != nullptr, "Command queue manager is not available!");
-	const GraphicsQueue* graphicsQueue = commandQueueManager->GetGraphicsQueue();
-	const ComputeQueue* computeQueue = commandQueueManager->GetComputeQueue();
-
-	auto funcGetQueueFamily = [&](RenderGraph::QueueType inQueue)->uint32_t
+	auto funcGetQueueFamily = [](RenderGraph::QueueType inQueue) -> uint32_t
 	{
-		if (inQueue == RenderGraph::QueueType::GRAPHICS)
-		{
-			CHECK_TRUE(graphicsQueue != nullptr, "Graphics command queue is not available!");
-			return device.GetQueueFamilyIndexOfType(QueueFamilyType::GRAPHICS);
-		}
-
-		CHECK_TRUE(computeQueue != nullptr, "Compute command queue is not available!");
-		return device.GetQueueFamilyIndexOfType(QueueFamilyType::COMPUTE);
+		return MyDevice::GetInstance().GetQueueFamilyIndexOfType(inQueue == RenderGraph::QueueType::GRAPHICS
+			? QueueFamilyType::GRAPHICS : QueueFamilyType::COMPUTE);
 	};
 
 	auto funcUsesQueueOwnershipTransfer = [&](const RenderGraph::BarrierPlan& inPlan, uint32_t& outSrcFamily, uint32_t& outDstFamily)->bool
@@ -1146,63 +1046,46 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 
 	for (const RenderGraph::BarrierPlan& plan : inBarrierPlans)
 	{
-		if (plan.external)
+		uint32_t srcFamily;
+		uint32_t dstFamily;
+		const bool ownershipTransfer = funcUsesQueueOwnershipTransfer(plan, srcFamily, dstFamily);
+		if (inMode == BarrierCommandMode::QUEUE_RELEASE && !ownershipTransfer)
 		{
-			const bool entering = plan.before == INVALID_INDEX && plan.after != INVALID_INDEX;
-			const bool leaving = plan.before != INVALID_INDEX && plan.after == INVALID_INDEX;
-			CHECK_TRUE(entering || leaving, "External render graph barrier must have exactly one boundary pass!");
-			const PassIndex boundaryPass = entering ? plan.after : plan.before;
-
-			if (plan.resourceType == RenderGraph::ResourceType::BUFFER)
-			{
-				const BufferIndex bufferIndex = plan.buffer;
-				CHECK_TRUE(bufferIndex < m_externalBufferInfos.size() && m_externalBufferInfos[bufferIndex].has_value(), "External render graph buffer is not set up!");
-				CHECK_TRUE(bufferIndex < m_buffers.size() && m_buffers[bufferIndex] != nullptr, "External render graph buffer is not available!");
-
-				const ExternalBufferInfo& externalInfo = m_externalBufferInfos[bufferIndex].value();
-				const RenderGraph::AccessState graphState = m_buildResult.GetBufferAccessState(boundaryPass, bufferIndex);
-
-				const Buffer::Information& bufferInfo = m_buffers[bufferIndex]->GetBufferInformation();
-				VkBufferMemoryBarrier barrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
-				barrier.srcAccessMask = _ToAccessFlags(entering ? externalInfo.enteringAccess : graphState.access);
-				barrier.dstAccessMask = _ToAccessFlags(entering ? graphState.access : externalInfo.leavingAccess);
-				barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-				barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-				barrier.buffer = m_buffers[bufferIndex]->GetVkBuffer();
-				barrier.offset = 0;
-				barrier.size = bufferInfo.size;
-				parameters.srcStageMask |= _ToStageFlags(entering ? externalInfo.enteringStage : graphState.stage);
-				parameters.dstStageMask |= _ToStageFlags(entering ? graphState.stage : externalInfo.leavingStage);
-				parameters.bufferBarriers.push_back(barrier);
-				continue;
-			}
-
-			const ImageIndex imageIndex = plan.image;
-			CHECK_TRUE(imageIndex < m_externalImageInfos.size() && m_externalImageInfos[imageIndex].has_value(), "External render graph image is not set up!");
-			CHECK_TRUE(imageIndex < m_images.size() && m_images[imageIndex] != nullptr, "External render graph image is not available!");
-
-			const ExternalImageInfo& externalInfo = m_externalImageInfos[imageIndex].value();
-			const RenderGraph::AccessState graphState =
-				m_buildResult.GetImageAccessState(boundaryPass, imageIndex, plan.subresourceRange);
-
-			VkImageMemoryBarrier barrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-			barrier.srcAccessMask = _ToAccessFlags(entering ? externalInfo.enteringAccess : graphState.access);
-			barrier.dstAccessMask = _ToAccessFlags(entering ? graphState.access : externalInfo.leavingAccess);
-			barrier.oldLayout = entering ? externalInfo.enteringLayout : graphState.layout;
-			barrier.newLayout = entering ? graphState.layout : externalInfo.leavingLayout;
-			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			barrier.image = m_images[imageIndex]->GetVkImage();
-			const RenderGraph::ImageSubresourceRange barrierRange =
-				m_buildResult.GetImageInfo(imageIndex).NormalizeSubresourceRange(plan.subresourceRange);
-			const ImageView view = m_images[imageIndex]->View(_MakeImageViewInfo(barrierRange));
-			barrier.subresourceRange = view.GetImageSubresourceRange();
-			resourceReferences.push_back(m_images[imageIndex]->_GetResourceReference());
-			parameters.srcStageMask |= _ToStageFlags(entering ? externalInfo.enteringStage : graphState.stage);
-			parameters.dstStageMask |= _ToStageFlags(entering ? graphState.stage : externalInfo.leavingStage);
-			parameters.imageBarriers.push_back(barrier);
 			continue;
 		}
+
+		RenderGraph::BarrierMasks masks;
+		if (plan.external)
+		{
+			const bool entering = plan.before == INVALID_INDEX;
+			if (plan.resourceType == RenderGraph::ResourceType::BUFFER)
+			{
+				const ExternalBufferInfo& info = m_externalBufferInfos.at(plan.buffer).value();
+				masks = m_buildResult.GetBarrierMasks(plan, entering ? info.enteringStage : info.leavingStage,
+					entering ? info.enteringAccess : info.leavingAccess);
+			}
+			else
+			{
+				const ExternalImageInfo& info = m_externalImageInfos.at(plan.image).value();
+				masks = m_buildResult.GetBarrierMasks(plan, entering ? info.enteringStage : info.leavingStage,
+					entering ? info.enteringAccess : info.leavingAccess, entering ? info.enteringLayout : info.leavingLayout);
+			}
+		}
+		else
+		{
+			masks = m_buildResult.GetBarrierMasks(plan);
+		}
+
+		if (ownershipTransfer && inMode == BarrierCommandMode::QUEUE_RELEASE)
+		{
+			masks.dstAccessMask = 0;
+		}
+		else if (ownershipTransfer && inMode == BarrierCommandMode::QUEUE_ACQUIRE)
+		{
+			masks.srcAccessMask = 0;
+		}
+		parameters.srcStageMask |= masks.srcStageMask;
+		parameters.dstStageMask |= masks.dstStageMask;
 
 		if (plan.resourceType == RenderGraph::ResourceType::IMAGE)
 		{
@@ -1210,62 +1093,16 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 			const RenderGraph::ImageSubresourceRange barrierRange =
 				m_buildResult.GetImageInfo(plan.image).NormalizeSubresourceRange(plan.subresourceRange);
 			const ImageView view = m_images[plan.image]->View(_MakeImageViewInfo(barrierRange));
-			const Image::Information& imageInfo = m_images[plan.image]->GetImageInformation();
-
-			RenderGraph::AccessState srcState;
-			RenderGraph::AccessState dstState;
-			if (plan.before == INVALID_INDEX)
-			{
-				CHECK_TRUE(plan.after != INVALID_INDEX, "Render graph initial image barrier target pass is invalid!");
-				dstState = m_buildResult.GetImageAccessState(plan.after, plan.image, plan.subresourceRange);
-				srcState.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-				srcState.stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-			}
-			else
-			{
-				CHECK_TRUE(plan.after != INVALID_INDEX, "Render graph image barrier target pass is invalid!");
-				srcState = m_buildResult.GetImageAccessState(plan.before, plan.image, plan.subresourceRange);
-				dstState = m_buildResult.GetImageAccessState(plan.after, plan.image, plan.subresourceRange);
-			}
-
-			RenderGraph::HazardType hazard = RenderGraph::HazardType::WAR;
-			if (plan.before == INVALID_INDEX || srcState.writes)
-			{
-				hazard = dstState.writes ? RenderGraph::HazardType::WAW : RenderGraph::HazardType::RAW;
-			}
-			uint32_t srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			uint32_t dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			const bool ownershipTransfer = funcUsesQueueOwnershipTransfer(plan, srcQueueFamilyIndex, dstQueueFamilyIndex);
-			if (inMode == BarrierCommandMode::QUEUE_RELEASE && !ownershipTransfer)
-			{
-				continue;
-			}
-
-			const bool executionOnly = !RenderGraph::_NeedsMemoryDependency(hazard, srcState.layout, dstState.layout);
-			VkAccessFlags2 srcAccess = executionOnly ? 0 : srcState.access;
-			VkAccessFlags2 dstAccess = executionOnly ? 0 : dstState.access;
-			if (ownershipTransfer && inMode == BarrierCommandMode::QUEUE_RELEASE)
-			{
-				dstAccess = 0;
-			}
-			else if (ownershipTransfer && inMode == BarrierCommandMode::QUEUE_ACQUIRE)
-			{
-				srcAccess = 0;
-			}
-
-			parameters.srcStageMask |= _ToStageFlags(srcState.stage);
-			parameters.dstStageMask |= _ToStageFlags(dstState.stage);
-
 			VkImageMemoryBarrier barrier{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-			barrier.srcAccessMask = _ToAccessFlags(srcAccess);
-			barrier.dstAccessMask = _ToAccessFlags(dstAccess);
-			barrier.oldLayout = srcState.layout;
-			barrier.newLayout = dstState.layout;
-			barrier.srcQueueFamilyIndex = srcQueueFamilyIndex;
-			barrier.dstQueueFamilyIndex = dstQueueFamilyIndex;
+			barrier.srcAccessMask = masks.srcAccessMask;
+			barrier.dstAccessMask = masks.dstAccessMask;
+			barrier.oldLayout = masks.oldLayout;
+			barrier.newLayout = masks.newLayout;
+			barrier.srcQueueFamilyIndex = srcFamily;
+			barrier.dstQueueFamilyIndex = dstFamily;
 			barrier.image = m_images[plan.image]->GetVkImage();
 			barrier.subresourceRange = view.GetImageSubresourceRange();
-			if (imageInfo.imageType == VK_IMAGE_TYPE_3D)
+			if (m_images[plan.image]->GetImageInformation().imageType == VK_IMAGE_TYPE_3D)
 			{
 				barrier.subresourceRange.layerCount = 1;
 			}
@@ -1275,42 +1112,14 @@ auto RenderGraphInstance::_CreateBarrierCommand(
 		else
 		{
 			CHECK_TRUE(plan.buffer < m_buffers.size() && m_buffers[plan.buffer] != nullptr, "Render graph barrier buffer is not available!");
-			CHECK_TRUE(plan.before != INVALID_INDEX && plan.after != INVALID_INDEX, "Render graph buffer barrier pass edge is invalid!");
-			const Buffer::Information& bufferInfo = m_buffers[plan.buffer]->GetBufferInformation();
-			const RenderGraph::AccessState srcState = m_buildResult.GetBufferAccessState(plan.before, plan.buffer);
-			const RenderGraph::AccessState dstState = m_buildResult.GetBufferAccessState(plan.after, plan.buffer);
-
-			const RenderGraph::HazardType hazard = srcState.writes ? (dstState.writes ? RenderGraph::HazardType::WAW : RenderGraph::HazardType::RAW) : RenderGraph::HazardType::WAR;
-			uint32_t srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			uint32_t dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			const bool ownershipTransfer = funcUsesQueueOwnershipTransfer(plan, srcQueueFamilyIndex, dstQueueFamilyIndex);
-			if (inMode == BarrierCommandMode::QUEUE_RELEASE && !ownershipTransfer)
-			{
-				continue;
-			}
-
-			const bool executionOnly = hazard == RenderGraph::HazardType::WAR;
-			VkAccessFlags2 srcAccess = executionOnly ? 0 : srcState.access;
-			VkAccessFlags2 dstAccess = executionOnly ? 0 : dstState.access;
-			if (ownershipTransfer && inMode == BarrierCommandMode::QUEUE_RELEASE)
-			{
-				dstAccess = 0;
-			}
-			else if (ownershipTransfer && inMode == BarrierCommandMode::QUEUE_ACQUIRE)
-			{
-				srcAccess = 0;
-			}
-			parameters.srcStageMask |= _ToStageFlags(srcState.stage);
-			parameters.dstStageMask |= _ToStageFlags(dstState.stage);
-
 			VkBufferMemoryBarrier barrier{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
-			barrier.srcAccessMask = _ToAccessFlags(srcAccess);
-			barrier.dstAccessMask = _ToAccessFlags(dstAccess);
-			barrier.srcQueueFamilyIndex = srcQueueFamilyIndex;
-			barrier.dstQueueFamilyIndex = dstQueueFamilyIndex;
+			barrier.srcAccessMask = masks.srcAccessMask;
+			barrier.dstAccessMask = masks.dstAccessMask;
+			barrier.srcQueueFamilyIndex = srcFamily;
+			barrier.dstQueueFamilyIndex = dstFamily;
 			barrier.buffer = m_buffers[plan.buffer]->GetVkBuffer();
 			barrier.offset = 0;
-			barrier.size = bufferInfo.size;
+			barrier.size = m_buffers[plan.buffer]->GetBufferInformation().size;
 			parameters.bufferBarriers.push_back(barrier);
 		}
 	}
@@ -1429,9 +1238,19 @@ auto RenderGraphInstance::_BuildExternalDependencyBindings() const -> std::vecto
 
 void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 {
+	CHECK_TRUE(inExecuteInfo.m_deviceContext != nullptr, "Render graph execution requires a device context!");
+	DeviceContext& context = *inExecuteInfo.m_deviceContext;
 	const RenderGraph::SubmitBoundary& graphBoundary = m_buildResult.GetGraphSubmitBoundary();
 	const bool usesGraphicsQueue = graphBoundary.lastGraphicsSubmit != INVALID_INDEX;
 	const bool usesComputeQueue = graphBoundary.lastComputeSubmit != INVALID_INDEX;
+	CHECK_TRUE(context.m_frameActive, "Render graph execution requires an active frame!");
+	auto hasPendingCommands = [&](QueueFamilyType queue) -> bool
+	{
+		return !context.m_queueRecordingStates[DeviceContext::_GetQueueIndex(queue)].pendingTickets.empty();
+	};
+	CHECK_TRUE(!(usesGraphicsQueue && hasPendingCommands(QueueFamilyType::GRAPHICS)) &&
+		!(usesComputeQueue && hasPendingCommands(QueueFamilyType::COMPUTE)),
+		"Submit pending commands before executing the render graph!");
 	CHECK_TRUE(!usesGraphicsQueue || inExecuteInfo.m_graphicsCompletionFence != nullptr,
 		"A graphics completion fence is required for this render graph execution!");
 	CHECK_TRUE(!usesComputeQueue || inExecuteInfo.m_computeCompletionFence != nullptr,
@@ -1448,14 +1267,6 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 	_BindExternalResources();
 	_CreateManagedRenderPasses();
 	_BuildCompiledGraphPlan();
-
-	auto& device = MyDevice::GetInstance();
-	SubmissionManager* commandQueueManager = device.GetCommandQueueManager();
-	CHECK_TRUE(commandQueueManager != nullptr, "Command queue manager is not available!");
-	GraphicsQueue* graphicsQueue = commandQueueManager->GetGraphicsQueue();
-	ComputeQueue* computeQueue = commandQueueManager->GetComputeQueue();
-	CHECK_TRUE(graphicsQueue != nullptr, "Graphics command queue is not available!");
-	CHECK_TRUE(computeQueue != nullptr, "Compute command queue is not available!");
 
 	std::vector<std::vector<QueueDependency*>> externalWaits(m_compiledPlan.submitBatches.size() * 2);
 	std::vector<std::vector<QueueDependency*>> externalSignals(m_compiledPlan.submitBatches.size() * 2);
@@ -1488,6 +1299,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		}
 	}
 	std::vector<std::unique_ptr<QueueDependency>> queueSyncDependencies;
+	bool submitted = false;
 	try
 	{
 		queueSyncDependencies.reserve(m_compiledPlan.queueSyncEdges.size());
@@ -1514,17 +1326,14 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		return true;
 	};
 
-	auto funcFillSyncInfo = [&](const std::vector<uint32_t>& inWaits, const std::vector<uint32_t>& inSignals)->CommandQueue::SubmitInfo
+	auto funcFillSyncInfo = [&](const std::vector<uint32_t>& inWaits, const std::vector<uint32_t>& inSignals)->SubmissionSyncInfo
 	{
-		CommandQueue::SubmitInfo syncInfo;
+		SubmissionSyncInfo syncInfo;
 		for (uint32_t syncEdge : inWaits)
 		{
 			CHECK_TRUE(syncEdge < queueSyncDependencies.size(), "Invalid render graph queue wait sync edge!");
 			CHECK_TRUE(queueSyncDependencies[syncEdge] != nullptr, "Render graph wait dependency is missing!");
-			const VkPipelineStageFlags waitStage = m_compiledPlan.queueSyncEdges[syncEdge].waitStage == 0
-				? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
-				: m_compiledPlan.queueSyncEdges[syncEdge].waitStage;
-			syncInfo.AddWaitQueueDependency(*queueSyncDependencies[syncEdge], waitStage);
+			syncInfo.AddWaitQueueDependency(*queueSyncDependencies[syncEdge], m_compiledPlan.queueSyncEdges[syncEdge].waitStage);
 		}
 
 		for (uint32_t syncEdge : inSignals)
@@ -1537,7 +1346,7 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 		return syncInfo;
 	};
 
-	auto funcAppendExternalSync = [&](CommandQueue::SubmitInfo& inoutSyncInfo, uint32_t inSubmitIndex, RenderGraph::QueueType inQueue)
+	auto funcAppendExternalSync = [&](SubmissionSyncInfo& inoutSyncInfo, uint32_t inSubmitIndex, RenderGraph::QueueType inQueue)
 	{
 		const size_t index = static_cast<size_t>(inSubmitIndex) * 2 + (inQueue == RenderGraph::QueueType::GRAPHICS ? 0 : 1);
 		for (QueueDependency* dependency : externalWaits[index])
@@ -1606,23 +1415,31 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 
 		if (hasGraphicsCommands)
 		{
-			CommandQueue::SubmitInfo syncInfo = funcFillSyncInfo(submitBatch.graphicsWaitSyncs, submitBatch.graphicsSignalSyncs);
+			SubmissionSyncInfo syncInfo = funcFillSyncInfo(submitBatch.graphicsWaitSyncs, submitBatch.graphicsSignalSyncs);
 			funcAppendExternalSync(syncInfo, submitIndex, RenderGraph::QueueType::GRAPHICS);
 			if (submitIndex == graphBoundary.lastGraphicsSubmit)
 			{
 				syncInfo.SetFence(*inExecuteInfo.m_graphicsCompletionFence);
 			}
-			graphicsQueue->Enqueue(&graphicsCommandBuffer, 1).Submit(std::move(syncInfo));
+			std::vector<CommandBuffer> buffers;
+			buffers.push_back(std::move(graphicsCommandBuffer));
+			context.CommitCommandsToQueue(QueueFamilyType::GRAPHICS, std::move(buffers));
+			context.SubmitQueue(QueueFamilyType::GRAPHICS, syncInfo);
+			submitted = true;
 		}
 		if (hasComputeCommands)
 		{
-			CommandQueue::SubmitInfo syncInfo = funcFillSyncInfo(submitBatch.computeWaitSyncs, submitBatch.computeSignalSyncs);
+			SubmissionSyncInfo syncInfo = funcFillSyncInfo(submitBatch.computeWaitSyncs, submitBatch.computeSignalSyncs);
 			funcAppendExternalSync(syncInfo, submitIndex, RenderGraph::QueueType::COMPUTE);
 			if (submitIndex == graphBoundary.lastComputeSubmit)
 			{
 				syncInfo.SetFence(*inExecuteInfo.m_computeCompletionFence);
 			}
-			computeQueue->Enqueue(&computeCommandBuffer, 1).Submit(std::move(syncInfo));
+			std::vector<CommandBuffer> buffers;
+			buffers.push_back(std::move(computeCommandBuffer));
+			context.CommitCommandsToQueue(QueueFamilyType::COMPUTE, std::move(buffers));
+			context.SubmitQueue(QueueFamilyType::COMPUTE, syncInfo);
+			submitted = true;
 		}
 	}
 		for (const std::unique_ptr<QueueDependency>& dependency : queueSyncDependencies)
@@ -1633,19 +1450,28 @@ void RenderGraphInstance::Execute(const ExecuteInfo& inExecuteInfo)
 	}
 	catch (...)
 	{
-		std::vector<QueueDependency*> dependenciesToDiscard;
-		dependenciesToDiscard.reserve(queueSyncDependencies.size() + externalDependencyBindings.size());
-		for (const std::unique_ptr<QueueDependency>& dependency : queueSyncDependencies)
+		if (!submitted) throw;
+
+		// A partial execution may never submit the consumer or completion fence.
+		// Retire outstanding signals without issuing another fallible submission.
+		auto discardSignals = [&](bool deviceIdle)
 		{
-			dependenciesToDiscard.push_back(dependency.get());
-		}
-		for (const ExternalDependencyBinding& binding : externalDependencyBindings)
+			auto& manager = *context.m_uptrCommandQueueManager;
+			for (const auto& dependency : queueSyncDependencies)
+				manager._DiscardGraphSignal(*dependency, deviceIdle);
+			for (const auto& binding : externalDependencyBindings)
+				manager._DiscardGraphSignal(*binding.dependency, deviceIdle);
+		};
+		try
 		{
-			dependenciesToDiscard.push_back(binding.dependency);
+			MyDevice::GetInstance().WaitIdle();
 		}
-		SubmissionManager* manager = device.GetCommandQueueManager();
-		CHECK_TRUE(manager != nullptr, "Command queue manager is not available!");
-		manager->_WaitIdleAndDiscardDependencies(dependenciesToDiscard.data(), dependenciesToDiscard.size());
+		catch (...)
+		{
+			discardSignals(false);
+			throw;
+		}
+		discardSignals(true);
 		throw;
 	}
 }

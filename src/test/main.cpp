@@ -752,6 +752,36 @@ namespace
 
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
 
+#if defined(VK_EXT_mesh_shader)
+	void TestRenderGraphGraphicsStageOrder()
+	{
+		RenderGraph graph;
+		auto addWriter = [&](const char* name, VkPipelineStageFlags2 stages)
+		{
+			RenderGraph::BufferInfo buffer;
+			buffer.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+			graph.AddBuffer(name, buffer);
+			RenderGraph::GraphicsPassInfo pass;
+			pass.AddDescriptorStorageBuffer(name, stages);
+			graph.AddPass(name, pass);
+		};
+		// Independent passes, declared in reverse order of their earliest stage.
+		addWriter("fragment", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+		addWriter("mesh", VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT);
+		addWriter("task", VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+		addWriter("vertex", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+
+		const auto& plan = graph.Build();
+		std::vector<std::string> names;
+		for (uint32_t i = 0; i < plan.GetSubmitBatchCount(); ++i)
+			for (const auto& group : plan.GetSubmitBatch(i).graphicsGroups)
+				for (const auto pass : group.passes)
+					names.push_back(plan.GetPass(pass).name);
+		const std::vector<std::string> expected{ "vertex", "task", "mesh", "fragment" };
+		CHECK_TRUE(names == expected, "Ready graphics passes must consider task and mesh before fragment!");
+	}
+#endif
+
 	void TestSharedExternalDependenciesAreAggregated()
 	{
 		CHECK_TRUE(RenderGraphTestProbe::SharedExternalDependenciesAreAggregated(),
@@ -776,6 +806,175 @@ namespace
 		CHECK_TRUE(false, "Expected exception was not thrown!");
 	}
 
+	void CheckRenderGraphBufferBarriers(VkPipelineStageFlags2 stages, VkPipelineStageFlags expectedStages)
+	{
+		RenderGraph graph;
+		RenderGraph::BufferInfo buffer;
+		buffer.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+		graph.AddBuffer("data", buffer);
+		RenderGraph::GraphicsPassInfo pass;
+		pass.AddDescriptorStorageBuffer("data", stages);
+		graph.AddPass("write", pass);
+
+		const auto& plan = graph.Build();
+		const auto writer = plan.GetPassIndex("write");
+		const auto data = plan.GetBufferIndex("data");
+		const auto state = plan.GetBufferAccessState(writer, data);
+		CHECK_TRUE(state.stage == stages && state.reads && state.writes &&
+			state.access == (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+			"Storage buffer usage must retain its exact shader stages and access!");
+
+		const auto& group = plan.GetSubmitBatch(0).graphicsGroups.at(0);
+		CHECK_TRUE(group.prologueBarriers.size() == 1 && group.epilogueBarriers.size() == 1);
+		const auto& before = group.prologueBarriers.front();
+		const auto& after = group.epilogueBarriers.front();
+		CHECK_TRUE(before.external && before.buffer == data && before.after == writer &&
+			before.before == RenderGraph::INVALID_INDEX);
+		CHECK_TRUE(after.external && after.buffer == data && after.before == writer &&
+			after.after == RenderGraph::INVALID_INDEX);
+
+		const auto emptyEnter = plan.GetBarrierMasks(before);
+		const auto emptyLeave = plan.GetBarrierMasks(after);
+		CHECK_TRUE(emptyEnter.srcStageMask == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT && emptyEnter.srcAccessMask == 0);
+		CHECK_TRUE(emptyLeave.dstStageMask == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT && emptyLeave.dstAccessMask == 0);
+		ExpectThrows([&] { plan.GetBarrierMasks(before, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT); },
+			"External access requires a pipeline stage");
+		ExpectThrows([&]
+		{
+			plan.GetBarrierMasks(after, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | (VkAccessFlags2{1} << 63));
+		}, "Unsupported render graph access");
+
+		const auto enter = plan.GetBarrierMasks(before, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+		const auto leave = plan.GetBarrierMasks(after, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+		constexpr VkAccessFlags storage = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		CHECK_TRUE(enter.srcStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT && enter.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT &&
+			enter.dstStageMask == expectedStages && enter.dstAccessMask == storage,
+			"Entering barrier lost shader or transfer synchronization!");
+		CHECK_TRUE(leave.srcStageMask == expectedStages && leave.srcAccessMask == storage &&
+			leave.dstStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT && leave.dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT,
+			"Leaving barrier lost shader or transfer synchronization!");
+
+#if defined(VK_KHR_acceleration_structure)
+		const auto build = plan.GetBarrierMasks(before, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+		const auto read = plan.GetBarrierMasks(after, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+			VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+		CHECK_TRUE(build.srcStageMask == VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR &&
+			build.srcAccessMask == VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR && build.dstStageMask == expectedStages,
+			"Acceleration structure build writes must reach the graph!");
+		CHECK_TRUE(read.dstStageMask == VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR &&
+			read.dstAccessMask == VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR && read.srcStageMask == expectedStages,
+			"Acceleration structure build reads must see graph writes!");
+#endif
+	}
+
+	void TestRenderGraphBarrierMasks()
+	{
+		CheckRenderGraphBufferBarriers(VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+#if defined(VK_EXT_mesh_shader)
+		CheckRenderGraphBufferBarriers(VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT, VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT);
+		CheckRenderGraphBufferBarriers(VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT, VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT);
+		CheckRenderGraphBufferBarriers(
+			VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+			VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+#endif
+#if defined(VK_KHR_ray_tracing_pipeline)
+		CheckRenderGraphBufferBarriers(VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR);
+#endif
+		ExpectThrows([]
+		{
+			CheckRenderGraphBufferBarriers(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | (VkPipelineStageFlags2{1} << 63),
+				VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+		}, "Unsupported render graph pipeline stage");
+	}
+
+	void TestRenderGraphImageBarrierMasks()
+	{
+		RenderGraph graph;
+		RenderGraph::ImageInfo image;
+		image.AddUsage(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+		graph.AddImage("color", image);
+		RenderGraph::GraphicsPassInfo writer;
+		writer.AddStorageImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+		graph.AddPass("produce", writer);
+		RenderGraph::GraphicsPassInfo reader;
+		reader.SetNeverCull();
+#if defined(VK_EXT_mesh_shader)
+		reader.AddSampledImage("color", VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT);
+		constexpr auto readStage = VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+#else
+		reader.AddSampledImage("color", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+		constexpr auto readStage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+#endif
+		graph.AddPass("consume", reader);
+
+		const auto& plan = graph.Build();
+		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
+		const auto initial = plan.GetBarrierMasks(groups.at(0).prologueBarriers.at(0));
+		CHECK_TRUE(initial.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && initial.newLayout == VK_IMAGE_LAYOUT_GENERAL &&
+			initial.srcStageMask == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT && initial.srcAccessMask == 0);
+		const auto& edge = groups.at(1).prologueBarriers.at(0);
+		CHECK_TRUE(edge.before == plan.GetPassIndex("produce") && edge.after == plan.GetPassIndex("consume"));
+		const auto read = plan.GetBarrierMasks(edge);
+		CHECK_TRUE(read.srcStageMask == VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT && read.dstStageMask == readStage &&
+			read.srcAccessMask == (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) &&
+			read.dstAccessMask == VK_ACCESS_SHADER_READ_BIT && read.oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
+			read.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			"Storage-to-sampled barrier must preserve the precise shader scopes and layout transition!");
+	}
+
+	void TestRenderGraphExternalImageLayouts()
+	{
+		RenderGraph graph;
+		RenderGraph::ImageInfo image;
+		image.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+		graph.AddImage("color", image);
+		RenderGraph::GraphicsPassInfo pass;
+		pass.AddStorageImage("color", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+		graph.AddPass("write", pass);
+
+		const auto& plan = graph.Build();
+		const auto& group = plan.GetSubmitBatch(0).graphicsGroups.at(0);
+		const auto& edge = group.epilogueBarriers.at(0);
+		const auto enter = plan.GetBarrierMasks(group.prologueBarriers.at(0));
+		CHECK_TRUE(enter.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && enter.newLayout == VK_IMAGE_LAYOUT_GENERAL);
+		ExpectThrows([&] { plan.GetBarrierMasks(edge); }, "Invalid external image leaving layout");
+		ExpectThrows([&] { plan.GetBarrierMasks(edge, 0, 0, VK_IMAGE_LAYOUT_PREINITIALIZED); },
+			"Invalid external image leaving layout");
+#if defined(VK_EXT_zero_initialize_device_memory)
+		ExpectThrows([&] { plan.GetBarrierMasks(edge, 0, 0, VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT); },
+			"Invalid external image leaving layout");
+#endif
+		const auto leave = plan.GetBarrierMasks(edge, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		CHECK_TRUE(leave.oldLayout == VK_IMAGE_LAYOUT_GENERAL && leave.newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+			leave.dstStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT && leave.dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT);
+	}
+
+	void TestRenderGraphWriteAfterRead()
+	{
+		RenderGraph graph;
+		RenderGraph::BufferInfo buffer;
+		buffer.SetAsExternal(RenderGraph::QueueType::GRAPHICS);
+		graph.AddBuffer("data", buffer);
+		RenderGraph::GraphicsPassInfo reader;
+		reader.AddDescriptorUniformBuffer("data", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
+		graph.AddPass("read", reader);
+		RenderGraph::GraphicsPassInfo writer;
+		writer.AddDescriptorStorageBuffer("data", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+		graph.AddPass("overwrite", writer);
+
+		const auto& plan = graph.Build();
+		const auto& groups = plan.GetSubmitBatch(0).graphicsGroups;
+		const auto enter = plan.GetBarrierMasks(groups.at(0).prologueBarriers.at(0));
+		CHECK_TRUE(enter.dstAccessMask == VK_ACCESS_UNIFORM_READ_BIT);
+		const auto& edge = groups.at(1).prologueBarriers.at(0);
+		CHECK_TRUE(edge.before == plan.GetPassIndex("read") && edge.after == plan.GetPassIndex("overwrite"));
+		const auto war = plan.GetBarrierMasks(edge);
+		CHECK_TRUE(war.srcStageMask == VK_PIPELINE_STAGE_VERTEX_SHADER_BIT && war.dstStageMask == VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT &&
+			war.srcAccessMask == 0 && war.dstAccessMask == 0, "Write after read only needs an execution dependency!");
+	}
+
 	void TestExecuteInfoOwnsTransientPassBindings()
 	{
 		RenderGraph graph;
@@ -797,6 +996,7 @@ namespace
 			"already set up");
 
 		RenderGraphInstance instance(graph);
+		ExpectThrows([&] { instance.Execute(executeInfo); }, "Render graph execution requires a device context");
 		RenderGraphTestProbe::ApplyPasses(instance, executeInfo);
 
 		const RenderGraphInstance::ExecuteInfo emptyExecuteInfo;
@@ -1915,6 +2115,13 @@ auto main(int argc, char** argv) -> int
 		TestCommandQueueRoleDeduplication();
 
 #if MY_VULKAN_ENABLE_RENDER_GRAPH
+		TestRenderGraphBarrierMasks();
+		TestRenderGraphImageBarrierMasks();
+		TestRenderGraphExternalImageLayouts();
+		TestRenderGraphWriteAfterRead();
+#if defined(VK_EXT_mesh_shader)
+		TestRenderGraphGraphicsStageOrder();
+#endif
 		TestSharedExternalDependenciesAreAggregated();
 		TestExecuteInfoOwnsTransientPassBindings();
 		TestCommandBufferRenderingScopeStateTransitions();

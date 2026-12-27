@@ -139,6 +139,16 @@ private:
 		bool external = false;
 	};
 
+	struct BarrierMasks
+	{
+		VkPipelineStageFlags srcStageMask;
+		VkPipelineStageFlags dstStageMask;
+		VkAccessFlags srcAccessMask;
+		VkAccessFlags dstAccessMask;
+		VkImageLayout oldLayout;
+		VkImageLayout newLayout;
+	};
+
 	struct QueueSyncPlan
 	{
 		PassIndex before = INVALID_INDEX;
@@ -294,6 +304,11 @@ private:
 			ImageIndex inImageIndex,
 			const ImageSubresourceRange& inSubresourceRange) const->AccessState;
 		auto GetBufferAccessState(PassIndex inPassIndex, BufferIndex inBufferIndex) const->AccessState;
+		// Resolve one scheduled barrier before any queue-family release/acquire split.
+		// The external state applies to the missing side of a graph boundary only.
+		auto GetBarrierMasks(const BarrierPlan& inPlan,
+			VkPipelineStageFlags2 inExternalStage = 0, VkAccessFlags2 inExternalAccess = 0,
+			VkImageLayout inExternalLayout = VK_IMAGE_LAYOUT_UNDEFINED) const -> BarrierMasks;
 	};
 
 	struct BuildContext
@@ -624,6 +639,8 @@ private:
 
 private:
 	static auto _GetQueueType(PassType inType) -> QueueType;
+	static auto _ToStageFlags(VkPipelineStageFlags2 inStage) -> VkPipelineStageFlags;
+	static auto _ToAccessFlags(VkAccessFlags2 inAccess) -> VkAccessFlags;
 	static auto _NeedsMemoryDependency(HazardType inHazard, VkImageLayout inOldLayout, VkImageLayout inNewLayout) -> bool;
 	auto _GetBufferIndex(const std::string& inName) const->BufferIndex;
 	auto _GetImageIndex(const std::string& inName) const->ImageIndex;
@@ -646,8 +663,8 @@ public:
 	void AddPass(const std::string& inName, const RenderGraph::PassInfo& inPassInfo);
 	void AddExtraPassDependency(const std::string& inHappensSooner, const std::string& inHappensLater);
 	void EnableResourceAliasing(bool inEnable);
-	const BuildResult& Build();
-	const BuildResult& GetBuildResult() const;
+	auto Build() -> const BuildResult&;
+	auto GetBuildResult() const -> const BuildResult&;
 };
 
 #endif // MY_VULKAN_ENABLE_RENDER_GRAPH

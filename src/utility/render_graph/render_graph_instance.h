@@ -5,6 +5,7 @@
 
 #include "render_graph.h"
 
+class DeviceContext;
 class GraphicsPipelineStateInfo;
 class HostFence;
 class QueueDependency;
@@ -38,6 +39,7 @@ public:
 		VkImageLayout enteringLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 		VkPipelineStageFlags2 enteringStage = 0;
 		VkAccessFlags2 enteringAccess = 0;
+		// Required for an external image. Supply a valid barrier destination layout.
 		VkImageLayout leavingLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 		VkPipelineStageFlags2 leavingStage = 0;
 		VkAccessFlags2 leavingAccess = 0;
@@ -110,10 +112,15 @@ public:
 		std::vector<PassBinding> m_passes;
 		std::vector<ExternalBufferBinding> m_externalBuffers;
 		std::vector<ExternalImageBinding> m_externalImages;
+		DeviceContext* m_deviceContext = nullptr;
 		HostFence* m_graphicsCompletionFence = nullptr;
 		HostFence* m_computeCompletionFence = nullptr;
 
 	public:
+		// Borrow a context with an active frame. Use its owning thread and submit
+		// prior work on both graph queues before Execute. All dependencies and
+		// completion fences must belong to this context.
+		void SetDeviceContext(DeviceContext& inContext) { m_deviceContext = &inContext; }
 		void SetUpPass(
 			const std::string& inName,
 			const PassInfo& inPassInfo);
@@ -156,7 +163,7 @@ private:
 		uint32_t dstSubmit = INVALID_INDEX;
 		RenderGraph::QueueType srcQueue = RenderGraph::QueueType::GRAPHICS;
 		RenderGraph::QueueType dstQueue = RenderGraph::QueueType::GRAPHICS;
-		VkPipelineStageFlags waitStage = 0;
+		VkPipelineStageFlags2 waitStage = 0;
 	};
 
 	struct CompiledSubmitBatch

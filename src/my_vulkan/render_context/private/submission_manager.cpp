@@ -400,6 +400,21 @@ auto SubmissionManager::_PeekDependencySignal(
 	return result;
 }
 
+#if MY_VULKAN_ENABLE_RENDER_GRAPH
+void SubmissionManager::_DiscardGraphSignal(QueueDependency& inDependency, bool inDeviceIdle)
+{
+	const auto iter = m_dependencySemaphores.find(&inDependency);
+	if (iter == m_dependencySemaphores.end()) return;
+
+	// Never recycle a signaled binary semaphore. If the device drain failed,
+	// the allocator still owns the semaphore until teardown.
+	const VkSemaphore semaphore = iter->second;
+	m_dependencySemaphores.erase(iter);
+	inDependency._CommitWait();
+	if (inDeviceIdle) m_semaphoreAllocator.Discard(semaphore);
+}
+#endif
+
 void SubmissionManager::_CommitPreparedSubmission(
 	size_t inQueueStateIndex,
 	QueueState& inoutState,
